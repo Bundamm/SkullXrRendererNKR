@@ -498,27 +498,83 @@ namespace Helpers
         {
             for (int i = _targets.Count - 1; i >= 0; i--)
             {
-                var target = _targets[i];
-                if (target.OwnerId == 0) continue; // główna czaszka zostaje
-
-                OnTargetRemoved?.Invoke(target);
-                _targets.RemoveAt(i);
-
-                // RenderTexture nie jest sprzątana przez GC razem z GameObjectem — bez jawnego
-                // Release() każdy Reset Cuts zostawiałby po sobie tekstury wszystkich obiektów.
-                if (target.Occupancy != null) { target.Occupancy.Release(); target.Occupancy = null; }
-
-                if (target.ProxyTransform != null)
-                {
-                    // Odpinamy od ewentualnego rodzica (nałożony kosz jest dzieckiem swojego źródła),
-                    // żeby zniszczenie nie pociągnęło za sobą niczego, co do niego nie należy.
-                    target.ProxyTransform.SetParent(null, false);
-                    Destroy(target.ProxyTransform.gameObject);
-                }
+                if (_targets[i].OwnerId == 0) continue; // główna czaszka zostaje
+                DestroyTargetAt(i);
             }
 
             _binBySource.Clear();
             _nextOwnerId = 1;
+            OnTargetsChanged?.Invoke();
+        }
+
+        private void DestroyTargetAt(int index)
+        {
+            var target = _targets[index];
+            OnTargetRemoved?.Invoke(target);
+            _targets.RemoveAt(index);
+
+            // RenderTexture nie jest sprzątana przez GC razem z GameObjectem — bez jawnego
+            // Release() każdy Reset Cuts zostawiałby po sobie tekstury wszystkich obiektów.
+            if (target.Occupancy != null) { target.Occupancy.Release(); target.Occupancy = null; }
+
+            if (target.ProxyTransform != null)
+            {
+                // Odpinamy od ewentualnego rodzica (nałożony kosz jest dzieckiem swojego źródła),
+                // żeby zniszczenie nie pociągnęło za sobą niczego, co do niego nie należy.
+                target.ProxyTransform.SetParent(null, false);
+                Destroy(target.ProxyTransform.gameObject);
+            }
+        }
+
+        /// <summary>
+        /// Stan listy obiektów na potrzeby przycisku Cancel (LongOperation): które obiekty istniały
+        /// i jaki był następny wolny OwnerId.
+        /// </summary>
+        public readonly struct Snapshot
+        {
+            internal readonly HashSet<byte> Owners;
+            internal readonly int NextOwnerId;
+
+            internal Snapshot(HashSet<byte> owners, int nextOwnerId)
+            {
+                Owners = owners;
+                NextOwnerId = nextOwnerId;
+            }
+        }
+
+        public Snapshot CaptureSnapshot()
+        {
+            var owners = new HashSet<byte>();
+            for (int i = 0; i < _targets.Count; i++) owners.Add(_targets[i].OwnerId);
+            return new Snapshot(owners, _nextOwnerId);
+        }
+
+        /// <summary>
+        /// Usuwa obiekty, które powstały po zrobieniu migawki (kawałek wydzielony przez przerwaną
+        /// operację, kosz utworzony przy jej pierwszym cięciu), i oddaje ich numery do puli. Woksele
+        /// tych obiektów wracają do właścicieli WCZEŚNIEJ, przez VolumeEditHistory.RevertTo — tu
+        /// sprzątamy wyłącznie scenę. Numery da się bezpiecznie cofnąć, bo w trakcie operacji nic
+        /// innego nie przydziela nowych (operacje są wzajemnie wykluczane).
+        /// </summary>
+        public void RestoreSnapshot(Snapshot snapshot)
+        {
+            if (snapshot.Owners == null) return;
+
+            bool changed = false;
+            for (int i = _targets.Count - 1; i >= 0; i--)
+            {
+                if (snapshot.Owners.Contains(_targets[i].OwnerId)) continue;
+                DestroyTargetAt(i);
+                changed = true;
+            }
+            if (!changed) return;
+
+            var staleBins = new List<byte>();
+            foreach (var pair in _binBySource)
+                if (pair.Value == null || !snapshot.Owners.Contains(pair.Value.OwnerId)) staleBins.Add(pair.Key);
+            foreach (var key in staleBins) _binBySource.Remove(key);
+
+            _nextOwnerId = snapshot.NextOwnerId;
             OnTargetsChanged?.Invoke();
         }
 

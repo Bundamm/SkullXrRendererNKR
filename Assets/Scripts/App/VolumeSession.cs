@@ -18,8 +18,9 @@ namespace SkullXrRendererNKR.App
     /// • Każdy setter emituje event TYLKO przy faktycznej zmianie wartości; widoki aktualizują się
     ///   z niego BEZ odsyłania zmiany z powrotem (inaczej suwak w goglach i na monitorze wpadłyby
     ///   w sprzężenie zwrotne).
-    /// • Ciężkie operacje idą przez RunExclusiveAsync, które podnosi flagę IsBusy — obie warstwy mają
-    ///   z czego wyszarzyć przyciski, zamiast pozwalać wystrzelić segmentację trzy razy pod rząd.
+    /// • Ciężkie operacje idą przez RunExclusiveAsync, które otwiera wpis w LongOperation — obie warstwy
+    ///   mają z czego wyszarzyć przyciski, zamiast pozwalać wystrzelić segmentację trzy razy pod rząd.
+    ///   IsBusy odzwierciedla LongOperation, więc obejmuje też operacje startowane kliknięciem w model.
     /// </summary>
     public class VolumeSession : MonoBehaviour
     {
@@ -66,7 +67,8 @@ namespace SkullXrRendererNKR.App
         public event Action<string> OnScanChanged;
         /// <summary>Wynik kliknięcia narzędziem diagnostycznym (tekst gotowy do pokazania).</summary>
         public event Action<string> OnInspectReport;
-        public bool IsBusy { get; private set; }
+        /// <summary>Trwa długa operacja — z dowolnego źródła (panel, menu na dłoni, kliknięcie w model).</summary>
+        public bool IsBusy => LongOperation.IsRunning;
         public string StatusMessage { get; private set; } = string.Empty;
         public bool IsVolumeReady => dicomData != null && dicomData.IsVolumeReady;
         public string CurrentScanPath => dicomData != null ? dicomData.CurrentSeriesPath : null;
@@ -87,6 +89,7 @@ namespace SkullXrRendererNKR.App
 
         private void OnEnable()
         {
+            LongOperation.OnRunningChanged += HandleOperationRunningChanged;
             if (objectManager != null) objectManager.OnTargetsChanged += RaiseTargetsChanged;
             if (volumePicker != null) volumePicker.OnInspectReport += RaiseInspectReport;
             if (dicomData != null)
@@ -98,6 +101,7 @@ namespace SkullXrRendererNKR.App
 
         private void OnDisable()
         {
+            LongOperation.OnRunningChanged -= HandleOperationRunningChanged;
             if (objectManager != null) objectManager.OnTargetsChanged -= RaiseTargetsChanged;
             if (volumePicker != null) volumePicker.OnInspectReport -= RaiseInspectReport;
             if (dicomData != null)
@@ -587,8 +591,9 @@ namespace SkullXrRendererNKR.App
         public UniTask GenerateMaskAsync() =>
             RunExclusiveAsync("Calculating structures…", () => dicomData.GenerateMorphologyMask());
 
+        // Cofania nie da się przerwać (decyzja Tomasza): przerwane cofanie byłoby mylące.
         public UniTask ResetCutsAsync() =>
-            RunExclusiveAsync("Undoing all cuts…", () => dicomData.ResetCutsAsync());
+            RunExclusiveAsync("Undoing all cuts…", () => dicomData.ResetCutsAsync(), cancellable: false);
 
         public UniTask ExtractPickedIslandAsync() =>
             RunExclusiveAsync("Setting structure aside…", async () =>
@@ -654,7 +659,7 @@ namespace SkullXrRendererNKR.App
             {
                 string label = await dicomData.UndoLastEditAsync();
                 SetStatus(label != null ? $"Undone: {label}." : "Nothing to undo.");
-            });
+            }, cancellable: false);
 
         public void ResetModelPosition()
         {
@@ -683,22 +688,45 @@ namespace SkullXrRendererNKR.App
                                                  CancellationToken ct = default)
         {
             if (dicomData == null) return false;
-            if (IsBusy)
+            if (!LongOperation.TryBegin("Loading scan…", out var operation))
             {
                 Debug.LogWarning("[VolumeSession] Trwa inna operacja — wczytywanie pominięte.");
                 return false;
             }
 
-            SetBusy(true, "Loading scan…");
+            // Cancel w goglach przerywa wczytywanie tak samo jak przycisk na ekranie startowym.
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, LongOperation.Token);
+
+            // Etapy wskaźnika: nagłówki ~10%, warstwy ~80% (faktyczny postęp), tekstura 3D ~10%.
+            string lastStage = null;
+            var tracked = new Progress<LoadDicomData.LoadProgress>(p =>
+            {
+                progress?.Report(p);
+                if (!LongOperation.IsRunning) return;
+                if (p.Stage != lastStage)
+                {
+                    lastStage = p.Stage;
+                    if (p.Stage == "Reading DICOM headers") LongOperation.Stage(0f, 0.1f);
+                    else if (p.Stage == "Loading slices") LongOperation.Stage(0.1f, 0.9f);
+                    else if (p.Stage == "Building 3D texture") LongOperation.Stage(0.9f, 1f);
+                }
+                if (p.Stage == "Loading slices" && p.Fraction >= 0f) LongOperation.Report(p.Fraction);
+            });
+
+            bool ok = false;
             try
             {
-                bool ok = await dicomData.LoadSeriesAsync(absolutePath, progress, ct);
+                ok = await dicomData.LoadSeriesAsync(absolutePath, tracked, linked.Token);
+                // LoadSeriesAsync zamienia przerwanie na „false” i sam zwalnia częściowo wczytane dane.
+                if (!ok && LongOperation.IsCancelling) operation.MarkCancelled();
                 OnScanChanged?.Invoke(CurrentScanPath);
                 return ok;
             }
             finally
             {
-                SetBusy(false, IsVolumeReady ? "Scan loaded." : "Could not load the scan.");
+                operation.Dispose();
+                if (!LongOperation.LastWasCancelled)
+                    SetStatus(IsVolumeReady ? "Scan loaded." : "Could not load the scan.");
             }
         }
 
@@ -720,19 +748,23 @@ namespace SkullXrRendererNKR.App
         /// wiedzą o blokadzie. Bez tego dwie równoległe segmentacje piszą po tych samych buforach
         /// roboczych VolumeMorphology, a użytkownik nie ma żadnego sygnału, że cokolwiek się liczy.
         /// </summary>
-        private async UniTask RunExclusiveAsync(string label, Func<UniTask> operation)
+        private async UniTask RunExclusiveAsync(string label, Func<UniTask> operation, bool cancellable = true)
         {
             if (dicomData == null) return;
-            if (IsBusy)
+            if (!LongOperation.TryBegin(label, out var scope, cancellable))
             {
-                Debug.LogWarning($"[VolumeSession] Pominięto „{label}” — trwa inna operacja ({StatusMessage}).");
+                Debug.LogWarning($"[VolumeSession] Pominięto „{label}” — trwa inna operacja ({LongOperation.Label}).");
                 return;
             }
 
-            SetBusy(true, label);
             try
             {
                 await operation();
+            }
+            catch (OperationCanceledException)
+            {
+                // Przycisk Cancel — operacja sama przywróciła stan sprzed kliknięcia.
+                scope.MarkCancelled();
             }
             catch (Exception ex)
             {
@@ -741,18 +773,34 @@ namespace SkullXrRendererNKR.App
             }
             finally
             {
-                // Status ustawiony w catch nie może zostać zamazany „gotowe”, więc sprawdzamy, czy
-                // wciąż wisi etykieta operacji.
-                SetBusy(false, StatusMessage == label ? "Done." : StatusMessage);
+                scope.Dispose();
             }
         }
 
-        private void SetBusy(bool busy, string status)
+        private string _operationLabel;
+
+        /// <summary>
+        /// Blokada i pasek stanu dla KAŻDEJ długiej operacji, także tej startowanej kliknięciem w
+        /// model. Status ustawiony przez samą operację (np. „Showing only ID 3.”, powód odmowy)
+        /// nie jest zamazywany przez „Done.”.
+        /// </summary>
+        private void HandleOperationRunningChanged(bool running)
         {
-            SetStatus(status);
-            if (IsBusy == busy) return;
-            IsBusy = busy;
-            OnBusyChanged?.Invoke(busy);
+            if (running)
+            {
+                _operationLabel = LongOperation.Label;
+                SetStatus(_operationLabel);
+            }
+            else if (StatusMessage == _operationLabel)
+            {
+                SetStatus(LongOperation.LastWasCancelled ? "Cancelled." : "Done.");
+            }
+            else if (LongOperation.LastWasCancelled)
+            {
+                SetStatus("Cancelled.");
+            }
+
+            OnBusyChanged?.Invoke(running);
         }
 
         private void SetStatus(string status)

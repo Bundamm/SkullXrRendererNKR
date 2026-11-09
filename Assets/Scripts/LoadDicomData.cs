@@ -7,6 +7,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Cysharp.Threading.Tasks;
 using Helpers;
+using SkullXrRendererNKR.App;
 using Unity.Collections;
 using Unity.Jobs;
 using UnityEngine;
@@ -206,6 +207,8 @@ public class LoadDicomData : MonoBehaviour
                 if (labels[i] == label && owners[i] == 0) return i;
             return -1;
         });
+        // Cancel w trakcie szukania: nic jeszcze nie zmieniliśmy, wystarczy nie ustawiać wyniku.
+        LongOperation.Token.ThrowIfCancellationRequested();
         // Przeliczenie w trakcie szukania zmieniło numerację — znaleziony woksel mógłby należeć do innej wyspy.
         if (found < 0 || generation != _morphologyGeneration) return false;
 
@@ -291,6 +294,11 @@ public class LoadDicomData : MonoBehaviour
     // mapy powstają sekwencyjnie i są maleńkie (siatka 512x mniejsza od wolumenu).
     private RenderTexture _occupancyScratch;
     private Texture2D  _transferTexture;
+
+    // Kopia kanału alfa funkcji transferu (ta sama tablica, która trafia do shadera). Dzięki niej
+    // CPU (np. kursor celowania w VolumePicker) wie, które gęstości są WIDOCZNE jako powierzchnia,
+    // dokładnie tak jak shader — bez czytania tekstury z GPU.
+    private float[]    _transferAlpha;
     private int        _paintOwnerKernel = -1;
     private int        _clearOwnerKernel = -1;
     private int        _tunnelOwnerKernel = -1;
@@ -499,6 +507,7 @@ public class LoadDicomData : MonoBehaviour
         // Zapisane indeksy odnoszą się do wymiarów POPRZEDNIEJ serii — po wczytaniu innej wskazywałyby
         // zupełnie inne miejsca w wolumenie.
         EditHistory.Clear();
+        HistoryMarkAtLastSegmentation = EditHistory.Mark;
 
         morphPickedVoxel = null;
         morphPickedVoxelOwnerId = 0;
@@ -981,7 +990,8 @@ public class LoadDicomData : MonoBehaviour
     /// </summary>
     public void RemoveConnectedObjectAt(Vector3Int voxel, byte ownerId = 0)
     {
-        RemoveConnectedObjectAtAsync(voxel, ownerId).Forget();
+        RunFromToolAsync("Moving structure to bin…",
+            () => RunRevertibleEditAsync(() => RemoveConnectedObjectAtAsync(voxel, ownerId))).Forget();
     }
 
     /// <summary>
@@ -1020,14 +1030,134 @@ public class LoadDicomData : MonoBehaviour
             return;
         }
 
-        int pIndex = VolumeSpaceTransform.GetFlatIndex(morphPickedVoxel.Value, _width, _height);
-        if (maskLabels.IsCreated && pIndex >= 0 && pIndex < maskLabels.Length && maskLabels[pIndex] == AccessoryPreviewLabel)
+        await RunRevertibleEditAsync(async () =>
         {
-            await DeleteAccessorySelectionAsync();
+            int pIndex = VolumeSpaceTransform.GetFlatIndex(morphPickedVoxel.Value, _width, _height);
+            if (maskLabels.IsCreated && pIndex >= 0 && pIndex < maskLabels.Length && maskLabels[pIndex] == AccessoryPreviewLabel)
+            {
+                await DeleteAccessorySelectionAsync();
+            }
+            else
+            {
+                await RemoveConnectedObjectAtAsync(morphPickedVoxel.Value, morphPickedVoxelOwnerId);
+            }
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // PRZERYWANIE DŁUGICH OPERACJI (przycisk Cancel, patrz App.LongOperation)
+    //
+    // Cancel ma przywrócić stan sprzed kliknięcia. Wszystkie edycje mają ten sam przebieg:
+    // (1) liczenie, co zmienić (bez zmian w danych), (2) szybki zapis do pieceOwnerMask, zawsze
+    // jako krok VolumeEditHistory, (3) długie przeliczenie struktur. Przerwanie w (1) niczego nie
+    // musi cofać. Przerwanie w (3) cofa krok z (2) przez historię (RevertTo) i zostawia STARE
+    // etykiety/maskę — VolumeMorphology.GenerateMaskAsync pisze do maskLabels dopiero po ostatnim
+    // punkcie przerwania, więc stare etykiety pasują do przywróconych właścicieli.
+    // -----------------------------------------------------------------------
+
+    /// <summary>
+    /// Znacznik historii z chwili ostatniego UDANEGO przeliczenia struktur. Wszystko, co doszło po
+    /// nim (pociągnięcia pędzlem, tunele), nie jest jeszcze ujęte w etykietach — przerwane
+    /// przeliczenie po cięciu cofa właśnie te kroki (patrz VolumePicker.RegenerateMorphologyAsync).
+    /// </summary>
+    public int HistoryMarkAtLastSegmentation { get; private set; }
+
+    private readonly struct EditSnapshot
+    {
+        public readonly int HistoryMark;
+        public readonly Vector3Int? PickedVoxel;
+        public readonly byte PickedOwner;
+        public readonly int MaskToKeep;
+        public readonly bool NegateMask, KeepBackground;
+        public readonly VolumeObjectManager.Snapshot Objects;
+        public readonly bool HasObjects;
+
+        public EditSnapshot(LoadDicomData d)
+        {
+            HistoryMark = d.EditHistory.Mark;
+            PickedVoxel = d.morphPickedVoxel;
+            PickedOwner = d.morphPickedVoxelOwnerId;
+            MaskToKeep = d.morphMaskToKeep;
+            NegateMask = d.morphNegateMask;
+            KeepBackground = d.morphKeepBackground;
+            HasObjects = d.volumeObjectManager != null;
+            Objects = HasObjects ? d.volumeObjectManager.CaptureSnapshot() : default;
         }
-        else
+    }
+
+    /// <summary>
+    /// Wykonuje edycję tak, żeby Cancel wracał do stanu sprzed niej: zapamiętuje stan, zgłasza
+    /// wskaźnikowi, czy da się jeszcze wrócić (krok za duży dla historii = już nie), a przy
+    /// przerwaniu przywraca właścicieli wokseli, obiekty sceny i wskazanie Pickera.
+    /// </summary>
+    private async UniTask RunRevertibleEditAsync(System.Func<UniTask> edit)
+    {
+        if (volumeObjectManager == null) volumeObjectManager = FindObjectOfType<VolumeObjectManager>();
+        var snapshot = new EditSnapshot(this);
+        LongOperation.SetCanCancel(() => EditHistory.CanRevertTo(snapshot.HistoryMark));
+
+        try
         {
-            await RemoveConnectedObjectAtAsync(morphPickedVoxel.Value, morphPickedVoxelOwnerId);
+            await edit();
+        }
+        catch (System.OperationCanceledException)
+        {
+            RestoreEditSnapshot(snapshot);
+            throw;
+        }
+    }
+
+    private void RestoreEditSnapshot(in EditSnapshot snapshot)
+    {
+        RevertEditsSince(snapshot.HistoryMark);
+        if (snapshot.HasObjects && volumeObjectManager != null) volumeObjectManager.RestoreSnapshot(snapshot.Objects);
+
+        morphPickedVoxel = snapshot.PickedVoxel;
+        morphPickedVoxelOwnerId = snapshot.PickedOwner;
+        morphMaskToKeep = snapshot.MaskToKeep;
+        morphNegateMask = snapshot.NegateMask;
+        morphKeepBackground = snapshot.KeepBackground;
+        Debug.Log("[LoadDicomData] Operacja przerwana — przywrócono stan sprzed kliknięcia.");
+    }
+
+    /// <summary>
+    /// Cofa wszystkie kroki historii zamknięte po znaczniku i od razu pokazuje to na GPU. Zwraca
+    /// false, gdy nie było czego cofać albo kroki przepadły (wtedy nic nie zmienia).
+    /// </summary>
+    public bool RevertEditsSince(int historyMark)
+    {
+        if (!pieceOwnerMask.IsCreated || !EditHistory.RevertTo(historyMark, pieceOwnerMask)) return false;
+        SyncOwnerMaskToGPU();
+        return true;
+    }
+
+    /// <summary>
+    /// Korzeń operacji uruchomionej kliknięciem w model (Picker, gumka) — te omijają VolumeSession,
+    /// więc same otwierają wpis we wskaźniku postępu (i tym samym blokadę paneli i kliknięć).
+    /// </summary>
+    private async UniTaskVoid RunFromToolAsync(string label, System.Func<UniTask> body)
+    {
+        if (!LongOperation.TryBegin(label, out var operation))
+        {
+            Debug.LogWarning($"[LoadDicomData] Pominięto „{label}” — trwa inna operacja ({LongOperation.Label}).");
+            return;
+        }
+
+        try
+        {
+            await body();
+        }
+        catch (System.OperationCanceledException)
+        {
+            operation.MarkCancelled();
+        }
+        catch (System.Exception ex)
+        {
+            Debug.LogError($"[LoadDicomData] Operacja „{label}” zakończyła się błędem: {ex.Message}\n{ex.StackTrace}");
+        }
+        finally
+        {
+            operation.Dispose();
         }
     }
 
@@ -1050,7 +1180,10 @@ public class LoadDicomData : MonoBehaviour
     /// </summary>
     public void PickAccessoryIslandAt(Vector3Int voxel, byte ownerId = 0)
     {
-        PickAccessoryIslandAtAsync(voxel, ownerId).Forget();
+        // Podgląd zmienia wyłącznie doraźne etykiety i wskazanie — przywracamy je przy Cancel tak
+        // samo jak przy edycjach (historia cofania nic tu nie dostaje, więc Cancel jest zawsze możliwy).
+        RunFromToolAsync("Selecting structure…",
+            () => RunRevertibleEditAsync(() => PickAccessoryIslandAtAsync(voxel, ownerId))).Forget();
     }
 
     // Wspólny token dla całej pracy zainicjowanej Pickerem (podgląd izolacji ORAZ usuwanie
@@ -1067,7 +1200,8 @@ public class LoadDicomData : MonoBehaviour
     {
         _pickCts?.Cancel();
         _pickCts?.Dispose();
-        _pickCts = new System.Threading.CancellationTokenSource();
+        // Powiązany z tokenem bieżącej długiej operacji — przycisk Cancel przerywa też liczenie Pickera.
+        _pickCts = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(LongOperation.Token);
         return _pickCts.Token;
     }
 
@@ -1095,13 +1229,14 @@ public class LoadDicomData : MonoBehaviour
             (accessoryMask, isMainBody) = await VolumeMorphology.FindComponentContainingSeedAsync(
                 _volumeHu, _width, _height, _depth, AccessoryPresenceThresholdHU, seedIndex,
                 Mathf.Max(morphExpandRadius, 1), _pixelSpacingX, _sliceThickness, morphErosionRadius,
-                pieceOwnerMask, ownerId, ct);
+                pieceOwnerMask, ownerId, ct, morphThresholdHU, LongOperation.Stage);
         }
         catch (System.OperationCanceledException)
         {
-            // Normalna ścieżka, nie błąd: użytkownik kliknął ponownie, zanim to liczenie się skończyło.
-            Debug.Log("[LoadDicomData] Pick anulowany — zastąpiony nowszym kliknięciem.");
-            return;
+            // Przycisk Cancel (albo zwolnienie serii). Maska jeszcze nietknięta — wystarczy przekazać
+            // przerwanie wyżej, do korzenia operacji.
+            Debug.Log("[LoadDicomData] Pick przerwany.");
+            throw;
         }
 
         try
@@ -1115,14 +1250,25 @@ public class LoadDicomData : MonoBehaviour
                 return;
             }
 
-            int len = _width * _height * _depth;
-            int count = 0;
-            for (int i = 0; i < len; i++)
+            // Zamazujemy każde POPRZEDNIE doraźne zaznaczenie (AccessoryPreviewLabel) i wpisujemy nowe —
+            // tylko jedno takie zaznaczenie może być aktywne naraz. Burst zamiast zwykłej pętli po całym
+            // wolumenie (ta pętla zatrzymywała obraz na czas swojego trwania). Run(), czyli nadal na wątku
+            // głównym, ale kilkadziesiąt razy szybciej: maskLabels czytają też inne skrypty w Update, a
+            // zapis z joba w tle w tym samym czasie system bezpieczeństwa Unity zgłosiłby jako błąd.
+            int count;
+            var countOut = new NativeArray<int>(1, Allocator.Persistent);
+            try
             {
-                // Zamazujemy każde POPRZEDNIE doraźne zaznaczenie (AccessoryPreviewLabel) i wpisujemy nowe —
-                // tylko jedno takie zaznaczenie może być aktywne naraz.
-                if (accessoryMask[i] == 255) { maskLabels[i] = AccessoryPreviewLabel; count++; }
-                else if (maskLabels[i] == AccessoryPreviewLabel) { maskLabels[i] = 0; }
+                new Helpers.ApplyPreviewLabelJob
+                {
+                    selection = accessoryMask, maskLabels = maskLabels,
+                    previewLabel = AccessoryPreviewLabel, count = countOut
+                }.Run();
+                count = countOut[0];
+            }
+            finally
+            {
+                countOut.Dispose();
             }
 
             if (count == 0)
@@ -1193,15 +1339,19 @@ public class LoadDicomData : MonoBehaviour
             return;
         }
 
-        int pIndex = VolumeSpaceTransform.GetFlatIndex(morphPickedVoxel.Value, _width, _height);
-        if (maskLabels.IsCreated && pIndex >= 0 && pIndex < maskLabels.Length && maskLabels[pIndex] == AccessoryPreviewLabel)
+        // Cancel w trakcie przeliczania po wydzieleniu zdejmuje nowy kawałek i oddaje woksele źródłu.
+        await RunRevertibleEditAsync(async () =>
         {
-            await ExtractAccessorySelectionAsync(morphPickedVoxelOwnerId);
-        }
-        else
-        {
-            await ExtractConnectedObjectAtAsync(morphPickedVoxel.Value, morphPickedVoxelOwnerId);
-        }
+            int pIndex = VolumeSpaceTransform.GetFlatIndex(morphPickedVoxel.Value, _width, _height);
+            if (maskLabels.IsCreated && pIndex >= 0 && pIndex < maskLabels.Length && maskLabels[pIndex] == AccessoryPreviewLabel)
+            {
+                await ExtractAccessorySelectionAsync(morphPickedVoxelOwnerId);
+            }
+            else
+            {
+                await ExtractConnectedObjectAtAsync(morphPickedVoxel.Value, morphPickedVoxelOwnerId);
+            }
+        });
     }
 
     private async UniTask ExtractAccessorySelectionAsync(byte ownerId)
@@ -1248,10 +1398,16 @@ public class LoadDicomData : MonoBehaviour
             GetMaskLabelSize(seedLabel) >= MinLegitBoneIslandVoxels;
         float presenceThresholdHU = seedIsLegitBone ? morphThresholdHU : AccessoryPresenceThresholdHU;
 
-        var (componentMask, isMainBody) = await VolumeMorphology.FindComponentContainingSeedAsync(
-            _volumeHu, _width, _height, _depth, presenceThresholdHU, seedIndex,
-            Mathf.Max(morphExpandRadius, 1), _pixelSpacingX, _sliceThickness, morphErosionRadius,
-            pieceOwnerMask, ownerId);
+        NativeArray<byte> componentMask;
+        bool isMainBody;
+        // Etapy wskaźnika: szukanie obiektu ~45%, zapis ~5%, przeliczenie struktur reszta.
+        using (LongOperation.Sub(0f, 0.45f))
+        {
+            (componentMask, isMainBody) = await VolumeMorphology.FindComponentContainingSeedAsync(
+                _volumeHu, _width, _height, _depth, presenceThresholdHU, seedIndex,
+                Mathf.Max(morphExpandRadius, 1), _pixelSpacingX, _sliceThickness, morphErosionRadius,
+                pieceOwnerMask, ownerId, LongOperation.Token, morphThresholdHU, LongOperation.Stage);
+        }
 
         try
         {
@@ -1334,6 +1490,7 @@ public class LoadDicomData : MonoBehaviour
             return;
         }
 
+        LongOperation.Stage(0.45f, 0.5f);
         EditHistory.Begin("Set structure aside");
 
         var (count, localMin, localMax) = await UniTask.RunOnThreadPool(() =>
@@ -1472,7 +1629,7 @@ public class LoadDicomData : MonoBehaviour
         // na tych nieaktualnych ID, a pierwsze przeliczenie (np. po cięciu) przenumerowywało je od
         // nowa — stąd „losowe” ID na głównej strukturze. Przeliczamy od razu, tak jak robi to
         // chowanie akcesorium do kosza.
-        await GenerateMorphologyMask();
+        using (LongOperation.Sub(0.5f, 1f)) await GenerateMorphologyMask();
     }
 
     /// <summary>
@@ -1495,6 +1652,7 @@ public class LoadDicomData : MonoBehaviour
         byte binOwner = ResolveCutBinOwner(sourceOwner);
         if (binOwner == 0) return;
 
+        LongOperation.Stage(0f, 0.1f);
         EditHistory.Begin("Move structure to bin");
 
         await UniTask.RunOnThreadPool(() =>
@@ -1517,7 +1675,7 @@ public class LoadDicomData : MonoBehaviour
 
         morphPickedVoxel = null;
         morphMaskToKeep = 0;
-        await GenerateMorphologyMask();
+        using (LongOperation.Sub(0.1f, 1f)) await GenerateMorphologyMask();
     }
 
     private async UniTask RemoveConnectedObjectAtAsync(Vector3Int voxel, byte ownerId = 0)
@@ -1559,17 +1717,21 @@ public class LoadDicomData : MonoBehaviour
         bool isMainBody;
         try
         {
-            (componentMask, isMainBody) = await VolumeMorphology.FindComponentContainingSeedAsync(
-                _volumeHu, _width, _height, _depth, presenceThresholdHU, seedIndex,
-                Mathf.Max(morphExpandRadius, 1), _pixelSpacingX, _sliceThickness, morphErosionRadius,
-                pieceOwnerMask, ownerId, ct);
+            // Etapy wskaźnika: szukanie obiektu ~45%, zapis ~5%, przeliczenie struktur reszta.
+            using (LongOperation.Sub(0f, 0.45f))
+            {
+                (componentMask, isMainBody) = await VolumeMorphology.FindComponentContainingSeedAsync(
+                    _volumeHu, _width, _height, _depth, presenceThresholdHU, seedIndex,
+                    Mathf.Max(morphExpandRadius, 1), _pixelSpacingX, _sliceThickness, morphErosionRadius,
+                    pieceOwnerMask, ownerId, ct, morphThresholdHU, LongOperation.Stage);
+            }
         }
         catch (System.OperationCanceledException)
         {
-            // Anulowane nowszym kliknięciem Pickera. Bezpieczne: maska własności jest mutowana dopiero
-            // PO powrocie z liczenia, więc przerwanie w jego trakcie nie zostawia stanu w połowie drogi.
-            Debug.Log("[LoadDicomData] Usuwanie wyspy anulowane — zastąpione nowszą operacją Pickera.");
-            return;
+            // Przycisk Cancel. Bezpieczne: maska własności jest mutowana dopiero PO powrocie z
+            // liczenia, więc przerwanie w jego trakcie nie zostawia stanu w połowie drogi.
+            Debug.Log("[LoadDicomData] Usuwanie wyspy przerwane.");
+            throw;
         }
 
         try
@@ -1593,6 +1755,7 @@ public class LoadDicomData : MonoBehaviour
             byte binOwner = ResolveCutBinOwner(ownerId);
             if (binOwner == 0) return;
 
+            LongOperation.Stage(0.45f, 0.5f);
             EditHistory.Begin("Move structure to bin");
 
             await UniTask.RunOnThreadPool(() =>
@@ -1622,7 +1785,7 @@ public class LoadDicomData : MonoBehaviour
             componentMask.Dispose();
         }
 
-        await GenerateMorphologyMask();
+        using (LongOperation.Sub(0.5f, 1f)) await GenerateMorphologyMask();
     }
 
     /// <summary>
@@ -1786,6 +1949,20 @@ public class LoadDicomData : MonoBehaviour
     // -----------------------------------------------------------------------
     #region Transfer Texture
 
+    /// <summary>
+    /// Alfa funkcji transferu dla danej gęstości (HU) — ta sama wartość, którą shader porównuje
+    /// z _SurfaceThreshold, żeby zdecydować „tu jest powierzchnia”. Interpolacja liniowa, jak
+    /// filtr dwuliniowy tekstury _TransferTex. Zwraca -1, gdy funkcja transferu jeszcze nie istnieje.
+    /// </summary>
+    public float TransferAlphaForHU(float hu)
+    {
+        if (_transferAlpha == null || _transferAlpha.Length < 2) return -1f;
+        float x = Mathf.Clamp01((hu - _huMin) / Mathf.Max(1f, _huMax - _huMin)) * (_transferAlpha.Length - 1);
+        int i0 = (int)x;
+        int i1 = Mathf.Min(i0 + 1, _transferAlpha.Length - 1);
+        return Mathf.Lerp(_transferAlpha[i0], _transferAlpha[i1], x - i0);
+    }
+
     private void BakeTransferTexture()
     {
         int w = 512;
@@ -1811,6 +1988,9 @@ public class LoadDicomData : MonoBehaviour
         }
         _transferTexture.SetPixels(colors);
         _transferTexture.Apply();
+
+        if (_transferAlpha == null || _transferAlpha.Length != w) _transferAlpha = new float[w];
+        for (int i = 0; i < w; i++) _transferAlpha[i] = colors[i].a;
 
         // Próg pomijania pustki liczymy WPROST z tej samej tablicy, która trafia do shadera — zamiast
         // zgadywać stałą, która rozjechałaby się przy każdej zmianie funkcji transferu. Szukamy
@@ -2418,6 +2598,12 @@ public class LoadDicomData : MonoBehaviour
         _morphologyGeneration++;
         int currentGen = _morphologyGeneration;
 
+        // Samodzielnie (przycisk „Recalculate”, przeliczenie po cięciu) to cała operacja; wewnątrz
+        // edycji wypełnia tylko jej końcowy etap (patrz LongOperation.Sub w wywołującym).
+        using var progress = LongOperation.BeginOrJoin("Calculating structures…");
+        // Znacznik zapamiętany NA STARCIE: kroki dodane w trakcie liczenia nie są w nim ujęte.
+        int historyMarkAtStart = EditHistory.Mark;
+
         Debug.Log("Rozpoczynam proces generowania maski morfologicznej...");
         try 
         {
@@ -2427,7 +2613,8 @@ public class LoadDicomData : MonoBehaviour
                 maskLabels = new NativeArray<byte>(_width * _height * _depth, Allocator.Persistent);
             }
 
-            var result = await VolumeMorphology.GenerateMaskAsync(_volumeHu, maskLabels, _width, _height, _depth, morphThresholdHU, morphErosionRadius, morphExpandRadius, _pixelSpacingX, _sliceThickness, pieceOwnerMask, 0);
+            var result = await VolumeMorphology.GenerateMaskAsync(_volumeHu, maskLabels, _width, _height, _depth, morphThresholdHU, morphErosionRadius, morphExpandRadius, _pixelSpacingX, _sliceThickness, pieceOwnerMask, 0,
+                LongOperation.Token, LongOperation.Stage);
 
             if (currentGen != _morphologyGeneration)
             {
@@ -2438,6 +2625,7 @@ public class LoadDicomData : MonoBehaviour
 
             _maskLabelSizes = result.labelSizesById;
             MaskLabelsVersion++;
+            HistoryMarkAtLastSegmentation = historyMarkAtStart;
             
             // AUTOMATYCZNE ŚLEDZENIE: Jeżeli mamy wskazany konkretny woksel, zaktualizuj MaskToKeep
             // na to ID, w którym aktualnie ten woksel się znajduje! Zapobiega to gubieniu czaszki przy cięciu.
@@ -2519,6 +2707,13 @@ public class LoadDicomData : MonoBehaviour
             {
                 Debug.LogWarning("[Morphology] _instancedMaterial jest nullem! Maska nie została przypisana.");
             }
+        }
+        catch (System.OperationCanceledException)
+        {
+            // Przycisk Cancel. maskLabels i maska na GPU zostały nietknięte (patrz GenerateMaskAsync);
+            // ewentualne cofnięcie zmian, które doprowadziły do przeliczenia, robi wywołujący.
+            Debug.Log("[Morphology] Przeliczanie struktur przerwane — zostaje poprzednia segmentacja.");
+            throw;
         }
         catch (System.Exception ex)
         {
@@ -2799,4 +2994,4 @@ public class LoadDicomData : MonoBehaviour
         // Reload Domain w Enter Play Mode Settings).
         Helpers.VolumeMorphology.DisposeStaticBuffers();
     }
-}
+}

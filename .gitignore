@@ -117,3 +117,10 @@ Assets/en/
 
 # Lokalne ustawienia narzedzi deweloperskich
 .claude/
+
+# Offline documentation (MRTK3, Unity 2022.3): local reference only, not versioned
+/[Dd]ocs/
+/[Dd]ocs~/
+/[Aa]ssets/[Dd]ocs/
+/[Aa]ssets/[Dd]ocs.meta
+/[Aa]ssets/[Dd]ocs~/

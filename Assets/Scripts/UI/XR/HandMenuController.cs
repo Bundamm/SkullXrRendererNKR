@@ -131,6 +131,9 @@ namespace SkullXrRendererNKR.UI.XR
             session.OnTargetsChanged += RebuildObjectRows;
             session.OnUndoHistoryChanged += RefreshUndoButton;
             session.OnRenderSettingsChanged += RefreshClipControls;
+            session.OnBusyChanged += HandleBusyChanged;
+            // Menu bywa schowane (dłoń opuszczona) akurat wtedy, gdy operacja się zaczyna albo kończy.
+            HandleBusyChanged(session.IsBusy);
         }
 
         private void OnDisable()
@@ -141,6 +144,7 @@ namespace SkullXrRendererNKR.UI.XR
             session.OnTargetsChanged -= RebuildObjectRows;
             session.OnUndoHistoryChanged -= RefreshUndoButton;
             session.OnRenderSettingsChanged -= RefreshClipControls;
+            session.OnBusyChanged -= HandleBusyChanged;
         }
 
         private void Start()
@@ -301,6 +305,8 @@ namespace SkullXrRendererNKR.UI.XR
 
                 _objectRows.Add(row);
                 AddToPage(Page.Objects, row);
+                // Wiersze potrafią powstać W TRAKCIE operacji (np. nowy kosz) — od razu w stanie blokady.
+                ApplyBusyState(row);
 
                 if (target.IsCutBin)
                 {
@@ -314,6 +320,7 @@ namespace SkullXrRendererNKR.UI.XR
 
                     _objectRows.Add(alignRow);
                     AddToPage(Page.Objects, alignRow);
+                    ApplyBusyState(alignRow);
                 }
             }
 
@@ -498,6 +505,49 @@ namespace SkullXrRendererNKR.UI.XR
         {
             if (_suppressCallbacks) return;
             change();
+        }
+
+        #endregion
+
+        // ------------------------------------------------------------------
+        #region Blokada w trakcie długiej operacji
+
+        private bool _dimmed;
+
+        /// <summary>
+        /// W trakcie długiej operacji wszystkie kontrolki menu są nieaktywne — tak samo jak panel na
+        /// monitorze. Przycisk zmiany strony zostaje aktywny: tylko przełącza widok menu. Przerwać
+        /// operację można przyciskiem Cancel przy wskaźniku postępu (OperationIndicatorXR).
+        /// Blokada działa od pierwszej klatki, ale przygaszenie dopiero razem z pojawieniem się
+        /// wskaźnika (LongOperation.ShowDelaySeconds) — szybkie kliknięcia nie mrugają całym menu.
+        /// </summary>
+        private void HandleBusyChanged(bool busy)
+        {
+            if (!busy) _dimmed = false;
+            foreach (var pair in _pageItems)
+                foreach (var item in pair.Value)
+                    ApplyBusyState(item);
+        }
+
+        private void Update()
+        {
+            if (!_dimmed && session != null && session.IsBusy && LongOperation.IsVisible)
+            {
+                _dimmed = true;
+                foreach (var pair in _pageItems)
+                    foreach (var item in pair.Value)
+                        ApplyBusyState(item);
+            }
+        }
+
+        private void ApplyBusyState(GameObject item)
+        {
+            if (item == null) return;
+            bool busy = session.IsBusy;
+            foreach (var control in item.GetComponentsInChildren<MixedReality.Toolkit.StatefulInteractable>(true))
+                control.enabled = !busy;
+            foreach (var text in item.GetComponentsInChildren<TMP_Text>(true))
+                text.alpha = busy && _dimmed ? 0.35f : 1f;
         }
 
         #endregion

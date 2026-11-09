@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using SkullXrRendererNKR.App;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.XR.Interaction.Toolkit;
@@ -210,7 +211,9 @@ namespace Helpers
             // i RemoveIsland (trzymanie = ciągłe "przywracanie"/gumka) — te odpalają się co klatkę.
             // TunnelCut też wspiera przytrzymanie, ale throttlowane (TunnelCutIntervalMs), bo pojedynczy
             // tunel to znacznie cięższa operacja (skanuje bounding box na wylot) niż lokalny pędzel.
-            if (_activeInteractor != null && _activeBrushTarget != null)
+            // W trakcie długiej operacji narzędzia nie działają (blokada — patrz App.LongOperation):
+            // pędzel pisałby po masce własności, którą właśnie czyta segmentacja.
+            if (_activeInteractor != null && _activeBrushTarget != null && !LongOperation.IsRunning)
             {
                 if (IsContinuousBrushMode(CurrentMode))
                 {
@@ -248,7 +251,8 @@ namespace Helpers
                 _strokeOpen = false;
             }
 
-            if (_needsMorphologyUpdate && !_isRegenerating && !IsBrushCurrentlyHeld() &&
+            // Gdy trwa inna długa operacja, przeliczenie po cięciu czeka na jej koniec (flaga zostaje).
+            if (_needsMorphologyUpdate && !_isRegenerating && !IsBrushCurrentlyHeld() && !LongOperation.IsRunning &&
                 Time.time - _lastBrushTime > Mathf.Max(BrushUpdateDelayMs, 0f) / 1000f)
             {
                 _needsMorphologyUpdate = false;
@@ -324,29 +328,30 @@ namespace Helpers
             if (_activeInteractor is UnityEngine.XR.Interaction.Toolkit.Interactors.XRRayInteractor active &&
                 active.TryGetCurrent3DRaycastHit(out RaycastHit _))
             {
-                origin = active.transform.position;
-                direction = active.transform.forward;
+                GetRayPose(active, out origin, out direction);
                 return true;
             }
 
-            // Żaden obiekt nie jest chwycony — szukamy interactora, który cokolwiek wskazuje.
+            // Żaden obiekt nie jest chwycony — szukamy promienia (ręka/wzrok), który cokolwiek wskazuje.
+            // W trybach pędzla celem promienia jest BrushProxy, a w trybie Picker — ObjectManipulator
+            // (BrushProxy jest wtedy wyłączony). Dawniej sprawdzany był tylko BrushProxy, więc na
+            // goglach w trybie Picker kursor w ogóle się nie pojawiał.
             if (_objectManager != null)
             {
                 var targets = _objectManager.Targets;
                 for (int i = 0; i < targets.Count; i++)
                 {
-                    var proxy = targets[i].BrushProxy;
-                    if (proxy == null || !proxy.activeInHierarchy) continue;
+                    var target = targets[i];
+                    if (!target.Visible) continue;
 
-                    var interactable = proxy.GetComponent<UnityEngine.XR.Interaction.Toolkit.Interactables.XRSimpleInteractable>();
-                    if (interactable == null || interactable.interactorsHovering.Count == 0) continue;
+                    var proxy = target.BrushProxy;
+                    if (proxy != null && proxy.activeInHierarchy &&
+                        TryGetHoveringRay(proxy.GetComponent<UnityEngine.XR.Interaction.Toolkit.Interactables.XRBaseInteractable>(), out origin, out direction))
+                        return true;
 
-                    var hovering = interactable.interactorsHovering[0];
-                    if (hovering?.transform == null) continue;
-
-                    origin = hovering.transform.position;
-                    direction = hovering.transform.forward;
-                    return true;
+                    if (target.Manipulator != null && target.Manipulator.isActiveAndEnabled &&
+                        TryGetHoveringRay(target.Manipulator, out origin, out direction))
+                        return true;
                 }
             }
 
@@ -360,6 +365,49 @@ namespace Helpers
             }
 
             return false;
+        }
+
+        /// <summary>
+        /// Promień pierwszego interactora PROMIENIOWEGO (ręka, wzrok), który najeżdża na obiekt.
+        /// Interactory bliskie (poke/grab) pomijamy — ich „forward” nie jest kierunkiem celowania.
+        /// </summary>
+        private static bool TryGetHoveringRay(UnityEngine.XR.Interaction.Toolkit.Interactables.XRBaseInteractable interactable,
+                                              out Vector3 origin, out Vector3 direction)
+        {
+            origin = Vector3.zero;
+            direction = Vector3.forward;
+            if (interactable == null) return false;
+
+            // Dwa przejścia: najpierw promień dłoni, dopiero potem wzrok. FuzzyGazeInteractor z MRTK3
+            // też dziedziczy po XRRayInteractor i na HL2 zwykle hoveruje równocześnie z dłonią — bez
+            // tej kolejności kursor potrafił chodzić za wzrokiem/głową zamiast za ręką.
+            var hovering = interactable.interactorsHovering;
+            for (int pass = 0; pass < 2; pass++)
+            {
+                for (int i = 0; i < hovering.Count; i++)
+                {
+                    if (hovering[i] is UnityEngine.XR.Interaction.Toolkit.Interactors.XRRayInteractor ray &&
+                        IsGazeInteractor(ray) == (pass == 1))
+                    {
+                        GetRayPose(ray, out origin, out direction);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        // Po nazwie typu, żeby nie wiązać skryptu z wewnętrznym assembly MRTK Input.
+        private static bool IsGazeInteractor(UnityEngine.XR.Interaction.Toolkit.Interactors.XRRayInteractor ray) =>
+            ray.GetType().Name.IndexOf("Gaze", System.StringComparison.OrdinalIgnoreCase) >= 0;
+
+        // rayOriginTransform to faktyczny początek promienia (u MRTK3 może być przesunięty względem
+        // samego obiektu interactora); transform jest tylko awaryjnym zapasem.
+        private static void GetRayPose(UnityEngine.XR.Interaction.Toolkit.Interactors.XRRayInteractor ray, out Vector3 origin, out Vector3 direction)
+        {
+            Transform t = ray.rayOriginTransform != null ? ray.rayOriginTransform : ray.transform;
+            origin = t.position;
+            direction = t.forward;
         }
 
         private void UpdateAimingCursor()
@@ -381,14 +429,24 @@ namespace Helpers
                 return;
             }
 
-            if (!TryResolveTarget(new Ray(origin, direction), out RaycastHit hit, out VolumeRenderTarget target))
+            // Collider (BoxCollider bryły) służy TYLKO do zawężenia, w które obiekty w ogóle warto
+            // patrzeć. Sam punkt i normalna pochodzą z raymarchingu po wokselach — dawniej kursor
+            // brał hit.point/hit.normal collidera i dlatego leżał na ścianie pudła, a nie na głowie.
+            if (!TryRaycastVisibleSurface(new Ray(origin, direction), out Vector3 surfacePoint, out Vector3 surfaceNormal,
+                                          out VolumeRenderTarget target))
             {
                 _cursor.Hide();
                 ResetAimSamples();
+                _hasSmoothedNormal = false;
                 return;
             }
 
-            Vector3 smoothed = PushAimSample(hit.point);
+            Vector3 smoothed = PushAimSample(surfacePoint);
+
+            // Normalna z gradientu skacze między sąsiednimi wokselami — wygładzamy ją, żeby pierścień
+            // nie „trzepotał”, ale na tyle słabo, żeby nadążał za krzywizną przy przesuwaniu.
+            _smoothedNormal = _hasSmoothedNormal ? Vector3.Slerp(_smoothedNormal, surfaceNormal, 0.35f) : surfaceNormal;
+            _hasSmoothedNormal = true;
 
             Color color = CurrentMode switch
             {
@@ -399,7 +457,196 @@ namespace Helpers
                 _ => AimingCursor.ColorInactive
             };
 
-            _cursor.Show(smoothed, hit.normal, BrushWorldRadius(target), color);
+            _cursor.Show(smoothed, _smoothedNormal, BrushWorldRadius(target), color);
+        }
+
+        private Vector3 _smoothedNormal = Vector3.forward;
+        private bool _hasSmoothedNormal;
+        private static readonly int SurfaceThresholdId = Shader.PropertyToID("_SurfaceThreshold");
+        private static readonly int RotationOffsetId = Shader.PropertyToID("_RotationOffset");
+        private static readonly int ClipPlaneId = Shader.PropertyToID("_ClipPlane");
+
+        /// <summary>
+        /// Najbliższy WIDOCZNY punkt powierzchni wzdłuż promienia, po wszystkich obiektach, w których
+        /// bryłę promień wchodzi. Sprawdzamy każdy trafiony obiekt, nie tylko najbliższe pudło —
+        /// promień potrafi przejść przez puste narożniki bryły jednego obiektu i trafić w powierzchnię
+        /// innego, który stoi za nim.
+        /// </summary>
+        private bool TryRaycastVisibleSurface(Ray ray, out Vector3 point, out Vector3 normal, out VolumeRenderTarget target)
+        {
+            point = Vector3.zero;
+            normal = -ray.direction;
+            target = null;
+
+            int n = Physics.RaycastNonAlloc(ray, _raycastBuffer, 1000f);
+            float bestDist = float.MaxValue;
+
+            for (int i = 0; i < n; i++)
+            {
+                var h = _raycastBuffer[i];
+                if (h.collider == null) continue;
+                if (!_colliderToTarget.TryGetValue(h.collider, out var t) || !t.Visible) continue;
+                if (h.distance >= bestDist) continue; // powierzchnia nie może być bliżej niż wejście w bryłę
+
+                if (MarchVisibleSurface(t, ray.origin, ray.direction, out Vector3 p, out Vector3 nrm))
+                {
+                    float d = Vector3.Dot(p - ray.origin, ray.direction);
+                    if (d < bestDist)
+                    {
+                        bestDist = d;
+                        point = p;
+                        normal = nrm;
+                        target = t;
+                    }
+                }
+            }
+            return target != null;
+        }
+
+        /// <summary>
+        /// Raymarching po CPU pierwszej powierzchni, którą shader faktycznie RYSUJE: te same reguły co
+        /// RaymarchCT_Simplified — płaszczyzna cięcia, własność woksela (wycięte/wydzielone nie należą
+        /// już do obiektu), maska izolacji wysp i alfa funkcji transferu ≥ _SurfaceThreshold (czyli też
+        /// aktualne okno gęstości).
+        ///
+        /// Koszt pod HoloLens 2: wszystkie przekształcenia są afiniczne, więc liczymy je RAZ na klatkę,
+        /// a w pętli zostaje dodawanie wektorów i odczyt z tablic. Krok zgrubny = 1/2 woksela, potem
+        /// doprecyzowanie ostatniego kroku co 1/8 woksela — rzędu tysiąca tanich iteracji na klatkę.
+        /// </summary>
+        private bool MarchVisibleSurface(VolumeRenderTarget target, Vector3 worldOrigin, Vector3 worldDir,
+                                         out Vector3 worldPoint, out Vector3 worldNormal)
+        {
+            worldPoint = Vector3.zero;
+            worldNormal = -worldDir;
+
+            var hu = _dicomData.VolumeHu;
+            var owner = _dicomData.pieceOwnerMask;
+            if (!hu.IsCreated || !owner.IsCreated || target.ProxyTransform == null) return false;
+
+            int W = _dicomData.Width, H = _dicomData.Height, D = _dicomData.Depth;
+            if (W <= 0 || H <= 0 || D <= 0) return false;
+
+            Transform tr = target.ProxyTransform;
+            Matrix4x4 localToWorld = tr.localToWorldMatrix;
+            Matrix4x4 worldToLocal = tr.worldToLocalMatrix;
+
+            Vector3 lo = worldToLocal.MultiplyPoint3x4(worldOrigin);
+            Vector3 ld = worldToLocal.MultiplyVector(worldDir).normalized; // patrz PerformRaymarchCore: Vector, nie Direction
+            if (!RayBoxIntersect(lo, ld, out float tEnter, out float tExit)) return false;
+            tEnter = Mathf.Max(tEnter, 0f);
+
+            Material mat = target.Material;
+            Vector3 rotOffset = Vector3.zero;
+            Vector4 clip = new Vector4(0, 1, 0, 0);
+            float surfaceThreshold = 0.25f;
+            if (mat != null)
+            {
+                if (mat.HasProperty(RotationOffsetId)) rotOffset = mat.GetVector(RotationOffsetId);
+                if (mat.HasProperty(ClipPlaneId)) clip = mat.GetVector(ClipPlaneId);
+                if (mat.HasProperty(SurfaceThresholdId)) surfaceThreshold = mat.GetFloat(SurfaceThresholdId);
+            }
+
+            // Lokalna pozycja obiektu -> ciągłe współrzędne wokselowe. Składamy ją z istniejących
+            // funkcji VolumeSpaceTransform (4 wywołania na klatkę), żeby nie powielać matematyki
+            // rotacji/sub-wolumenu, którą trzeba trzymać w zgodzie z shaderem.
+            Vector3 c = target.SubLocalCenter, sz = target.SubLocalSize;
+            Vector3 dims = new Vector3(W, H, D);
+            Vector3 v0 = Vector3.Scale(VolumeSpaceTransform.LocalToUVW(VolumeSpaceTransform.SubLocalToOriginalLocal(Vector3.zero, c, sz), rotOffset), dims);
+            Vector3 vx = Vector3.Scale(VolumeSpaceTransform.LocalToUVW(VolumeSpaceTransform.SubLocalToOriginalLocal(Vector3.right, c, sz), rotOffset), dims) - v0;
+            Vector3 vy = Vector3.Scale(VolumeSpaceTransform.LocalToUVW(VolumeSpaceTransform.SubLocalToOriginalLocal(Vector3.up, c, sz), rotOffset), dims) - v0;
+            Vector3 vz = Vector3.Scale(VolumeSpaceTransform.LocalToUVW(VolumeSpaceTransform.SubLocalToOriginalLocal(Vector3.forward, c, sz), rotOffset), dims) - v0;
+            var localToVoxel = new Matrix4x4(vx, vy, vz, new Vector4(v0.x, v0.y, v0.z, 1f));
+
+            Vector3 vStart = localToVoxel.MultiplyPoint3x4(lo);
+            Vector3 vDir = localToVoxel.MultiplyVector(ld);
+            float vLen = vDir.magnitude;
+            if (vLen < 1e-6f) return false;
+
+            // Odległość od płaszczyzny cięcia jest liniowa w t — bez TransformPoint w pętli.
+            Vector3 clipN = new Vector3(clip.x, clip.y, clip.z);
+            float clipStart = Vector3.Dot(clipN, localToWorld.MultiplyPoint3x4(lo)) + clip.w;
+            float clipSlope = Vector3.Dot(clipN, localToWorld.MultiplyVector(ld));
+
+            byte ownerId = target.OwnerId;
+            float coarse = 0.5f / vLen; // pół woksela w t — 1 woksel potrafił przeskoczyć cienką kość pod ostrym kątem
+
+            float tPrev = tEnter;
+            for (float t = tEnter; t <= tExit; t += coarse)
+            {
+                if (IsSurfaceSample(t))
+                {
+                    // Doprecyzowanie: od poprzedniego (pustego) kroku do tego co 1/8 woksela.
+                    float fine = coarse * 0.25f;
+                    float tHit = t;
+                    for (float tf = tPrev; tf < t; tf += fine)
+                        if (IsSurfaceSample(tf)) { tHit = tf; break; }
+
+                    Vector3 hitLocal = lo + ld * tHit;
+                    worldPoint = localToWorld.MultiplyPoint3x4(hitLocal);
+
+                    Vector3 vHit = vStart + vDir * tHit;
+                    worldNormal = SurfaceNormal(vHit, localToVoxel * worldToLocal, worldDir);
+                    return true;
+                }
+                tPrev = t;
+            }
+            return false;
+
+            bool IsSurfaceSample(float ts)
+            {
+                if (clipStart + clipSlope * ts > 0f) return false; // odcięte płaszczyzną (jak w shaderze)
+                Vector3 v = vStart + vDir * ts;
+                if (v.x < 0f || v.y < 0f || v.z < 0f || v.x > W || v.y > H || v.z > D) return false;
+                int idx = VoxelIndex(v);
+                return IsVisibleSurfaceVoxel(idx);
+            }
+
+            int VoxelIndex(Vector3 v)
+            {
+                int x = Mathf.Clamp((int)v.x, 0, W - 1);
+                int y = Mathf.Clamp((int)v.y, 0, H - 1);
+                int z = Mathf.Clamp((int)v.z, 0, D - 1);
+                return z * W * H + y * W + x;
+            }
+
+            bool IsVisibleSurfaceVoxel(int idx)
+            {
+                if (owner[idx] != ownerId) return false;            // wycięte / wydzielone gdzie indziej
+                if (!IsVoxelVisibleUnderMask(idx, ownerId)) return false; // izolacja / ukryte wyspy
+                float a = _dicomData.TransferAlphaForHU(hu[idx]);
+                return a >= 0f ? a >= surfaceThreshold : hu[idx] >= CutThresholdHU; // brak LUT -> stary próg
+            }
+
+            // Normalna z gradientu „widocznej gęstości”: woksele niewidoczne (wycięte, ukryte maską)
+            // liczą się jak powietrze — dzięki temu na ściance wyciętej dziury albo na granicy
+            // izolowanej wyspy pierścień leży płasko na tym, co faktycznie widać.
+            Vector3 SurfaceNormal(Vector3 vh, Matrix4x4 worldToVoxel, Vector3 rayDir)
+            {
+                int x = Mathf.Clamp((int)vh.x, 0, W - 1);
+                int y = Mathf.Clamp((int)vh.y, 0, H - 1);
+                int z = Mathf.Clamp((int)vh.z, 0, D - 1);
+
+                Vector3 g = new Vector3(
+                    Dens(x + 1, y, z) - Dens(x - 1, y, z),
+                    Dens(x, y + 1, z) - Dens(x, y - 1, z),
+                    Dens(x, y, z + 1) - Dens(x, y, z - 1));
+
+                // f(world) = g(worldToVoxel * world)  =>  grad_world = J^T * grad_voxel
+                Vector3 n = -worldToVoxel.transpose.MultiplyVector(g);
+                if (n.sqrMagnitude < 1e-10f) return -rayDir;
+                n.Normalize();
+                if (Vector3.Dot(n, rayDir) > 0f) n = -n; // pierścień zawsze zwrócony do patrzącego
+                return n;
+            }
+
+            float Dens(int x, int y, int z)
+            {
+                x = Mathf.Clamp(x, 0, W - 1);
+                y = Mathf.Clamp(y, 0, H - 1);
+                z = Mathf.Clamp(z, 0, D - 1);
+                int idx = z * W * H + y * W + x;
+                return IsVisibleSurfaceVoxel(idx) ? hu[idx] : -1000f;
+            }
         }
 
         #endregion
@@ -433,6 +680,9 @@ namespace Helpers
         {
             if (CurrentMode != ToolMode.Picker) return;
             if (!target.Visible) return;
+            // Blokada kliknięć w model w trakcie długiej operacji. Przesuwanie/obracanie modelu
+            // (ten sam chwyt) działa dalej — blokujemy tylko akcję narzędzia.
+            if (LongOperation.IsRunning) return;
 
             Vector3 origin = args.interactorObject.transform.position;
             Vector3 hitPoint = origin;
@@ -491,7 +741,7 @@ namespace Helpers
                 _activeBrushTarget = null;
             }
 
-            if (_needsMorphologyUpdate && !_isRegenerating)
+            if (_needsMorphologyUpdate && !_isRegenerating && !LongOperation.IsRunning)
             {
                 _needsMorphologyUpdate = false;
                 _isRegenerating = true;
@@ -527,6 +777,19 @@ namespace Helpers
 
         private async Cysharp.Threading.Tasks.UniTaskVoid RegenerateMorphologyAsync()
         {
+            if (!LongOperation.TryBegin("Calculating structures…", out var operation))
+            {
+                // Coś innego właśnie wystartowało — spróbujemy ponownie po jego zakończeniu.
+                _needsMorphologyUpdate = true;
+                _isRegenerating = false;
+                return;
+            }
+
+            // Cancel = stan sprzed cięcia: cofamy wszystkie pociągnięcia/tunele, których ostatnia
+            // udana segmentacja jeszcze nie objęła (dokładnie te, które to przeliczenie miało ująć).
+            int historyMark = _dicomData.HistoryMarkAtLastSegmentation;
+            LongOperation.SetCanCancel(() => _dicomData.EditHistory.CanRevertTo(historyMark));
+
             try
             {
                 // Pędzel/tunel piszą wprost do _OwnerTex na GPU, z pominięciem SyncOwnerMaskToGPU, więc
@@ -538,8 +801,16 @@ namespace Helpers
                 _dicomData.RebuildAllOwnerOccupancy();
                 await _dicomData.GenerateMorphologyMask();
             }
+            catch (System.OperationCanceledException)
+            {
+                operation.MarkCancelled();
+                _dicomData.RevertEditsSince(historyMark);
+                // Cięcia cofnięte, więc nie ma już czego przeliczać.
+                _needsMorphologyUpdate = false;
+            }
             finally
             {
+                operation.Dispose();
                 // UWAGA: świadomie NIE wołamy tu już System.GC.Collect().
                 // Wymuszony pełny GC (blokujący na Mono/IL2CPP) po KAŻDYM przeliczeniu maski
                 // dokładał dziesiątki-setki ms zacięcia przy każdym cięciu — na HoloLens 2
@@ -581,6 +852,8 @@ namespace Helpers
 
         private void HandleMouseInput()
         {
+            // Blokada kliknięć w model w trakcie długiej operacji (patrz App.LongOperation).
+            if (LongOperation.IsRunning) return;
             if (IsPointerOverUI()) return;
             if (Mouse.current == null) return;
             if (_mainCamera == null) return;
@@ -708,7 +981,7 @@ namespace Helpers
             }
             else if (leftClickUp || rightClickUp)
             {
-                if (CurrentMode == ToolMode.Cut && _needsMorphologyUpdate && !_isRegenerating)
+                if (CurrentMode == ToolMode.Cut && _needsMorphologyUpdate && !_isRegenerating && !LongOperation.IsRunning)
                 {
                     _needsMorphologyUpdate = false;
                     _isRegenerating = true;

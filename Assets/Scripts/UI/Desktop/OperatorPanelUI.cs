@@ -123,6 +123,7 @@ namespace SkullXrRendererNKR.UI.Desktop
             // Odczyty bez własnych eventów (FPS, wskazanie Pickerem) — odpytywane, ale tanio:
             // przerysowanie tekstu następuje tylko przy faktycznej zmianie albo co kilka klatek.
             UpdateInfoOverlay();
+            UpdateProgressIndicator();
             PollPickedIsland();
 
             // Ctrl+Z obok przycisku: odruch jest na tyle powszechny, że brak skrótu sam w sobie
@@ -250,8 +251,10 @@ namespace SkullXrRendererNKR.UI.Desktop
             // Przezroczysta warstwa nad CAŁYM panelem zamiast wyłączania każdego przycisku z osobna:
             // kontrolek jest kilkadziesiąt i dochodzą kolejne, a każda pominięta w takiej liście
             // byłaby cichą dziurą pozwalającą wystrzelić drugą ciężką operację w trakcie pierwszej.
+            // Startuje przezroczysta: przyciemnia się dopiero, gdy operacja trwa dłużej niż próg
+            // wskaźnika postępu (patrz UpdateProgressIndicator), a blokuje kliknięcia od razu.
             _busyOverlay = DesktopUIFactory.CreatePanel(panel.transform, "BusyOverlay",
-                                                        new Color(0.05f, 0.05f, 0.06f, 0.55f));
+                                                        new Color(0.05f, 0.05f, 0.06f, 0f));
             var overlayRect = DesktopUIFactory.Stretch((RectTransform)_busyOverlay.transform);
             // Pasek stanu zostaje odsłonięty — to jedyne miejsce, które mówi, na co właściwie czekamy.
             overlayRect.offsetMin = new Vector2(0f, 36f);
@@ -260,6 +263,7 @@ namespace SkullXrRendererNKR.UI.Desktop
             // Nakładka PRZED oknem potwierdzenia: późniejsze dziecko Canvasu rysuje się wyżej, a
             // nakładka nie może przykrywać zasłony modalnej.
             BuildInfoOverlay();
+            BuildProgressIndicator();
             BuildConfirmDialog();
 
             ShowTab(0);
@@ -353,7 +357,13 @@ namespace SkullXrRendererNKR.UI.Desktop
 
         private void HandleBusyChanged(bool busy)
         {
-            if (_busyOverlay != null) _busyOverlay.gameObject.SetActive(busy);
+            if (_busyOverlay != null)
+            {
+                // Przezroczysta na starcie każdej operacji — przyciemnienie dokłada UpdateProgressIndicator po progu.
+                var c = _busyOverlay.color;
+                _busyOverlay.color = new Color(c.r, c.g, c.b, 0f);
+                _busyOverlay.gameObject.SetActive(busy);
+            }
             // Segmentacja przelicza etykiety, więc objętość wskazanej struktury mogła się zmienić,
             // choć samo wskazanie (woksel) zostało to samo.
             if (!busy) RefreshPickedIsland();

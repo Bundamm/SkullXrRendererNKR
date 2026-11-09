@@ -90,7 +90,12 @@ Shader "Unlit/Volume/RaymarchCT_Surface"
     {
         Tags { "Queue"="Transparent" "RenderType"="Transparent" }
         Blend SrcAlpha OneMinusSrcAlpha
-        Cull Off
+        // Rysujemy TYLKO tylne ściany sześcianu. Promień i tak liczymy od kamery (tEnter w
+        // RayBoxIntersect), więc ściana służy wyłącznie do "zapalenia" piksela. Przy Cull Off
+        // każdy piksel bryły był rysowany dwa razy (ściana przednia + tylna) i cały raymarch
+        // liczył się dwukrotnie, a półprzezroczysta warstwa naczyń była mieszana podwójnie.
+        // Front, a nie Back: tylne ściany są widoczne także, gdy kamera jest W ŚRODKU bryły.
+        Cull Front
         ZWrite Off
 
         Pass
@@ -266,6 +271,34 @@ Shader "Unlit/Volume/RaymarchCT_Surface"
 
                 tEnter = max(tEnter, 0.0);
 
+                // --- PŁASZCZYZNA CIĘCIA: raz na piksel zamiast w każdej próbce ---
+                // Wartość płaszczyzny wzdłuż promienia jest LINIOWA w t (obiekt->świat to przekształcenie
+                // afiniczne), więc wystarczy policzyć, gdzie promień ją przecina, i przyciąć odcinek
+                // [tEnter, tExit]. Wcześniej test stał w pętli PRZED przeskakiwaniem pustki: odcięta
+                // część modelu była maszerowana krok po kroku po _StepSize, nic nie rysując, a każda
+                // próbka płaciła mnożenie przez macierz. Wynik jest ten sam: próbka jest odrzucana, gdy
+                // dot(n, worldPos) + w > 0.
+                {
+                    // Płaszczyzna świata przeniesiona do przestrzeni obiektu: n_obj = M^T n, w_obj = n·T + w.
+                    float3 nW   = _ClipPlane.xyz;
+                    float3 nObj = mul(nW, (float3x3)unity_ObjectToWorld);
+                    float  wObj = dot(nW, unity_ObjectToWorld._m03_m13_m23) + _ClipPlane.w;
+                    float  f0   = dot(nObj, rayOrigin) + wObj;   // wartość w t = 0
+                    float  df   = dot(nObj, rayDir);             // przyrost na jednostkę t
+                    if (abs(df) < 1e-8)
+                    {
+                        // Promień równoległy do płaszczyzny: albo cały odcięty, albo cały widoczny.
+                        if (f0 > 0.0) discard;
+                    }
+                    else
+                    {
+                        float tPlane = -f0 / df;
+                        if (df > 0.0) tExit  = min(tExit,  tPlane);  // odcięte ZA płaszczyzną
+                        else          tEnter = max(tEnter, tPlane);  // odcięte PRZED płaszczyzną
+                    }
+                    if (tEnter >= tExit) discard;
+                }
+
                 // Jitter anty-banding (z powrotem z Time na prośbę)
                 float2 screenUV = i.pos.xy / _ScreenParams.xy;
                 float3 seed     = float3(screenUV, _Time.y);
@@ -312,10 +345,7 @@ Shader "Unlit/Volume/RaymarchCT_Surface"
                     if (any(samplePos < _MinBounds.xyz) || any(samplePos > _MaxBounds.xyz))
                         { t += _StepSize; continue; }
 
-                    // Clip plane
-                    float3 worldPos = mul(unity_ObjectToWorld, float4(samplePos,1)).xyz;
-                    if (dot(_ClipPlane.xyz, worldPos) + _ClipPlane.w > 0)
-                        { t += _StepSize; continue; }
+                    // Płaszczyzna cięcia: obsłużona przed pętlą (przycięcie tEnter/tExit).
 
                     // --- SUB-VOLUME REMAP (Piece Ownership) ---
                     // Mapuje lokalną -0.5..0.5 przestrzeń TEGO obiektu na odpowiedni podzbiór

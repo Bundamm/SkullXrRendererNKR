@@ -42,6 +42,7 @@ namespace Helpers
         private class Step
         {
             public string Label;
+            public int Serial;
             public readonly List<int> Indices = new List<int>();
             public readonly List<byte> PreviousOwners = new List<byte>();
         }
@@ -49,6 +50,23 @@ namespace Helpers
         private readonly List<Step> _steps = new List<Step>();
         private Step _current;
         private bool _currentOverflowed;
+
+        // Numeracja kroków na potrzeby przerywania długich operacji (LongOperation): operacja
+        // zapamiętuje Mark na starcie, a Cancel cofa wszystko, co doszło później (RevertTo).
+        // _serial rośnie przy KAŻDYM zamkniętym kroku, także przepełnionym, którego nie da się
+        // zapamiętać; _lostUpTo = najwyższy numer kroku, którego już nie da się cofnąć (wypadł poza
+        // MaxSteps, był za duży albo historię wyczyszczono).
+        private int _serial;
+        private int _lostUpTo;
+
+        /// <summary>
+        /// Znacznik bieżącego stanu historii. RevertTo(znacznik) cofa wszystkie kroki zamknięte
+        /// później — pod warunkiem, że żaden z nich nie przepadł (CanRevertTo).
+        /// </summary>
+        public int Mark => _serial;
+
+        /// <summary>Czy wszystkie kroki zamknięte po znaczniku da się jeszcze cofnąć.</summary>
+        public bool CanRevertTo(int mark) => mark >= _lostUpTo;
 
         /// <summary>Zmieniła się zawartość historii — UI ma odświeżyć przycisk cofania.</summary>
         public event Action OnChanged;
@@ -111,6 +129,8 @@ namespace Helpers
             if (_currentOverflowed)
             {
                 _currentOverflowed = false;
+                // Zmiana się wydarzyła, ale nie mamy jej zapisu — nic sprzed niej nie da się już cofnąć.
+                _lostUpTo = ++_serial;
                 if (_steps.Count > 0)
                 {
                     _steps.Clear();
@@ -124,8 +144,13 @@ namespace Helpers
 
             if (step.Indices.Count == 0) return;
 
+            step.Serial = ++_serial;
             _steps.Add(step);
-            while (_steps.Count > MaxSteps) _steps.RemoveAt(0);
+            while (_steps.Count > MaxSteps)
+            {
+                _lostUpTo = Mathf.Max(_lostUpTo, _steps[0].Serial);
+                _steps.RemoveAt(0);
+            }
 
             OnChanged?.Invoke();
         }
@@ -164,10 +189,38 @@ namespace Helpers
             return true;
         }
 
+        /// <summary>
+        /// Cofa WSZYSTKIE kroki zamknięte po znaczniku (od najnowszego) — przycisk Cancel długiej
+        /// operacji wraca w ten sposób do stanu sprzed kliknięcia. Zwraca true, gdy cokolwiek
+        /// przepisano (wywołujący musi wtedy zsynchronizować maskę z GPU). Nic nie robi, gdy
+        /// CanRevertTo(mark) jest fałszywe — częściowe cofnięcie dałoby stan, którego nikt nie widział.
+        /// </summary>
+        public bool RevertTo(int mark, NativeArray<byte> owners)
+        {
+            if (!CanRevertTo(mark) || !owners.IsCreated) return false;
+
+            bool changed = false;
+            while (_steps.Count > 0 && _steps[_steps.Count - 1].Serial > mark)
+            {
+                var step = _steps[_steps.Count - 1];
+                _steps.RemoveAt(_steps.Count - 1);
+                for (int i = step.Indices.Count - 1; i >= 0; i--)
+                {
+                    int index = step.Indices[i];
+                    if (index >= 0 && index < owners.Length) owners[index] = step.PreviousOwners[i];
+                }
+                changed = true;
+            }
+
+            if (changed) OnChanged?.Invoke();
+            return changed;
+        }
+
         public void Clear()
         {
             _current = null;
             _currentOverflowed = false;
+            _lostUpTo = _serial;
             if (_steps.Count == 0) return;
 
             _steps.Clear();
