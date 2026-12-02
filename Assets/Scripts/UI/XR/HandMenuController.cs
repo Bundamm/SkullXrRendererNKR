@@ -38,13 +38,17 @@ namespace SkullXrRendererNKR.UI.XR
         // Kolejność MUSI odpowiadać kolejności przycisków tworzonych w BuildToolsPage.
         private static readonly Helpers.ToolMode[] ToolOrder =
         {
+            Helpers.ToolMode.Move,
             Helpers.ToolMode.Picker,
             Helpers.ToolMode.Cut,
             Helpers.ToolMode.RemoveIsland,
+            Helpers.ToolMode.RemoveObject,
             Helpers.ToolMode.TunnelCut
         };
 
-        private static readonly string[] ToolNames = { "Wskaż", "Tnij", "Gumka", "Tunel" };
+        // Tymczasowo: to menu zastąpi nowe UI w goglach (HoloLensUIBuilder). Move i Remove dodane
+        // tylko po to, żeby do tego czasu dało się w goglach przesuwać modele — dawniej robił to Pick.
+        private static readonly string[] ToolNames = { "Move", "Pick", "Cut", "Restore", "Remove", "Tunnel" };
 
         [Header("Referencje (puste = znajdź automatycznie)")]
         public VolumeSession session;

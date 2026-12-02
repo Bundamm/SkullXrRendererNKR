@@ -967,6 +967,14 @@ public class LoadDicomData : MonoBehaviour
         cutPaintCompute.SetFloat("_RestoreOwnerNorm", sourceOwnerId / 255f);
         cutPaintCompute.SetFloat("_EraseMode", erase ? 1f : 0f);
 
+        // Restore przywraca tylko materiał widoczny przy aktualnym progu „Visible material” —
+        // dawniej wracało też to, czego przy obecnych ustawieniach nie widać, i wychodziło na jaw
+        // dopiero po zmianie progu. Próg leży pół poziomu kwantyzacji PONIŻEJ poziomu progu, więc
+        // test na GPU (wartość tekstury R16) daje dokładnie to samo co IsRestorableVoxel na CPU.
+        if (_volumeTexture == null) return;
+        cutPaintCompute.SetTexture(_paintOwnerKernel, "_VolumeTexRO", _volumeTexture);
+        cutPaintCompute.SetFloat("_RestoreMinNorm", (RestoreThresholdLevel - 0.5f) / 65535f);
+
         int gx = Mathf.CeilToInt(sizeX / 4f);
         int gy = Mathf.CeilToInt(sizeY / 4f);
         int gz = Mathf.CeilToInt(sizeZ / 4f);
@@ -1860,6 +1868,27 @@ public class LoadDicomData : MonoBehaviour
         if (volumeObjectManager == null) return 0;
         return volumeObjectManager.TryGetCutBin(sourceOwnerId, out var bin) ? bin.OwnerId : (byte)0;
     }
+
+    /// <summary>
+    /// Poziom (0..65535) wartości HU w teksturze wolumenu — DOKŁADNIE to samo wyrażenie co przy
+    /// budowie _volumeTexture, żeby porównania na CPU i GPU dawały identyczny wynik co do woksela.
+    /// </summary>
+    private ushort HuToTextureLevel(float hu)
+    {
+        float range    = Mathf.Max(1f, _huMax - _huMin);
+        float invRange = 1f / range;
+        float norm = (hu - _huMin) * invRange;
+        return (ushort)(Mathf.Clamp01(norm) * 65535f + 0.5f);
+    }
+
+    private ushort RestoreThresholdLevel => HuToTextureLevel(VisibleMaterialThresholdHU);
+
+    /// <summary>
+    /// Czy pędzel Restore może przywrócić ten woksel: tylko materiał widoczny przy aktualnym
+    /// progu „Visible material”. Odpowiednik warunku w CSPaintOwnerBrush (PaintCutMask.compute).
+    /// </summary>
+    public bool IsRestorableVoxel(int index) =>
+        HuToTextureLevel(_volumeHu[index]) >= RestoreThresholdLevel;
 
     private float HuToNormalized(float hu)
     {

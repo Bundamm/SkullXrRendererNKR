@@ -23,21 +23,27 @@ namespace SkullXrRendererNKR.UI.Desktop
         // Kolejność MUSI odpowiadać kolejności etykiet w kontrolce wyboru narzędzia.
         private static readonly Helpers.ToolMode[] ToolOrder =
         {
+            Helpers.ToolMode.Move,
             Helpers.ToolMode.Picker,
             Helpers.ToolMode.Cut,
             Helpers.ToolMode.RemoveIsland,
+            Helpers.ToolMode.RemoveObject,
             Helpers.ToolMode.TunnelCut,
             Helpers.ToolMode.Inspect
         };
 
-        private static readonly string[] ToolNames = { "Pick", "Cut", "Restore", "Tunnel", "Inspect" };
+        private static readonly string[] ToolNames = { "Move", "Pick", "Cut", "Restore", "Remove", "Tunnel", "Inspect" };
 
         // Objaśnienia narzędzi — w dymkach nad przyciskami, nie na stałe pod nimi.
         private static readonly string[] ToolHints =
         {
+            "Left-drag moves an object, Shift + left-drag rotates it, Ctrl + wheel scales it. Locked objects do not move. " +
+            "Camera (any tool): hold right mouse button to look around and fly with W/A/S/D (Q/E down/up, Shift faster), " +
+            "middle button pans, wheel zooms.",
             "Click a structure on the model to isolate it from the rest.",
             "Drag over the model to cut material away. Cut material goes to the bin, it is not deleted.",
-            "Drag over a spot to bring back material that was moved to the bin.",
+            "Drag over a spot to bring back cut material. Only material visible at the current settings comes back.",
+            "Click an object to move the whole detached object to the bin (e.g. scanner table, mask).",
             "One click drills straight through the model along the view direction.",
             "Click the model to read the density (HU) and island ID under the cursor. Changes nothing."
         };
@@ -86,6 +92,7 @@ namespace SkullXrRendererNKR.UI.Desktop
         private DesktopUIFactory.SliderControl _brushRadius, _cutThreshold, _maxCutDepth;
 
         private RectTransform _objectListRoot;
+        private Toggle _lockAllToggle;
 
         private RemotingConnectionManager _remoting;
         private TMP_InputField _remotingIpInput;
@@ -119,6 +126,10 @@ namespace SkullXrRendererNKR.UI.Desktop
             DesktopUIFactory.AddTooltip(DesktopUIFactory.CreateButton(page, "Reset model position",
                                           () => session.ResetModelPosition()),
                 "Moves the model back to its starting position, rotation and scale.");
+
+            DesktopUIFactory.AddTooltip(DesktopUIFactory.CreateButton(page, "Reset camera",
+                                          () => DesktopCameraController.ResetCamera()),
+                "Moves the PC camera back to where it started (also the Home key). Without a headset only.");
 
             DesktopUIFactory.CreateSeparator(page);
 
@@ -690,7 +701,12 @@ namespace SkullXrRendererNKR.UI.Desktop
                 System.Array.IndexOf(ToolOrder, session.ToolMode),
                 i => Apply(() => session.ToolMode = ToolOrder[i]));
             for (int i = 0; i < _toolSelector.Buttons.Length; i++)
+            {
                 DesktopUIFactory.AddTooltip(_toolSelector.Buttons[i], ToolHints[i]);
+                // 7 narzędzi w jednym rzędzie panelu o szerokości 400 px — przy 13 pt „Restore”
+                // i „Inspect” nie mieściły się w przycisku.
+                _toolSelector.Buttons[i].GetComponentInChildren<TextMeshProUGUI>().fontSize = 11f;
+            }
 
             // Wynik narzędzia Diagn. — widoczny tylko przy tym narzędziu, patrz UpdateToolHint.
             var inspectPanel = DesktopUIFactory.CreateAutoHeightPanel(page, "InspectResult", DesktopUIFactory.Palette.Panel);
@@ -799,6 +815,16 @@ namespace SkullXrRendererNKR.UI.Desktop
                 : $"Selected on: <b>{owner}</b>";
         }
 
+        /// <summary>
+        /// Blokada zmieniona w goglach albo tutaj — przełącznik „Lock all” i wiersze obiektów muszą
+        /// pokazywać aktualny stan.
+        /// </summary>
+        private void HandleLockChanged()
+        {
+            if (_lockAllToggle != null) _lockAllToggle.SetIsOnWithoutNotify(session.LockAll);
+            RefreshObjectList();
+        }
+
         private void HandleToolModeChanged(Helpers.ToolMode mode)
         {
             if (_toolSelector == null) return;
@@ -830,6 +856,10 @@ namespace SkullXrRendererNKR.UI.Desktop
                 "Untick to hide an object. Tools always act on whatever the ray hits, so a hidden " +
                 "object cannot be cut by accident. A bin can be overlaid on its source to see where " +
                 "material was cut from.");
+
+            _lockAllToggle = DesktopUIFactory.AddTooltip(DesktopUIFactory.CreateToggle(page, "Lock all objects in place",
+                session.LockAll, v => Apply(() => session.LockAll = v)),
+                "Nothing can be moved, rotated or scaled until you unlock. Cutting and picking still work.");
 
             _objectListRoot = DesktopUIFactory.CreateRect(page, "ObjectList");
             DesktopUIFactory.AddVerticalLayout(_objectListRoot.gameObject, 4f, 0);
@@ -871,7 +901,18 @@ namespace SkullXrRendererNKR.UI.Desktop
             visibilityRect.anchorMax = new Vector2(1f, 1f);
             visibilityRect.pivot = new Vector2(0.5f, 1f);
             visibilityRect.offsetMin = new Vector2(8f, -32f);
-            visibilityRect.offsetMax = new Vector2(-8f, -2f);
+            visibilityRect.offsetMax = new Vector2(-84f, -2f);
+
+            // Lock tego jednego obiektu — po prawej stronie wiersza, obok widoczności.
+            var lockToggle = DesktopUIFactory.AddTooltip(DesktopUIFactory.CreateToggle(row.transform, "Lock",
+                session.IsTargetLocked(target), v => session.SetTargetLocked(target, v)),
+                "This object cannot be moved, rotated or scaled until unlocked.");
+            var lockRect = (RectTransform)lockToggle.transform;
+            lockRect.anchorMin = new Vector2(1f, 1f);
+            lockRect.anchorMax = new Vector2(1f, 1f);
+            lockRect.pivot = new Vector2(1f, 1f);
+            lockRect.offsetMin = new Vector2(-80f, -32f);
+            lockRect.offsetMax = new Vector2(-8f, -2f);
 
             if (!target.IsCutBin) return;
 

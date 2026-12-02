@@ -47,7 +47,10 @@ namespace SkullXrRendererNKR.App
             internal Scope(float from, float to)
             {
                 From = from; To = to;
-                StageFrom = from; StageTo = from;
+                // Domyślny etap = cały zakres. Bez tego zakres, w którym nikt nie wywołał Stage(),
+                // miał szerokość zero: pierścień stał na 0%, a zakres zagnieżdżony (BeginOrJoin)
+                // dziedziczył od rodzica pusty przedział [0, 0] i też niczego nie wypełniał.
+                StageFrom = from; StageTo = to;
             }
 
             /// <summary>
@@ -68,6 +71,26 @@ namespace SkullXrRendererNKR.App
         private static float s_stageFrom, s_stageTo, s_stageStartTime, s_reported;
 
         public static bool IsRunning => s_stack.Count > 0;
+
+        /// <summary>
+        /// Przy wyłączonym Reload Domain (Enter Play Mode Options) stan statyczny przeżywa wyjście
+        /// z Play — operacja przerwana wyjściem blokowałaby wtedy cały następny Play.
+        /// </summary>
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetStatics()
+        {
+            s_stack.Clear();
+            s_cts?.Dispose();
+            s_cts = null;
+            s_cancellable = false;
+            s_canCancelNow = null;
+            s_stageFrom = s_stageTo = s_stageStartTime = s_reported = 0f;
+            Label = null;
+            IsCancelling = false;
+            LastWasCancelled = false;
+            StartTime = 0f;
+            OnRunningChanged = null;
+        }
 
         /// <summary>Nazwa operacji do pokazania użytkownikowi, np. „Calculating structures…”.</summary>
         public static string Label { get; private set; }
@@ -131,7 +154,8 @@ namespace SkullXrRendererNKR.App
             Label = string.IsNullOrEmpty(label) ? "Working…" : label;
             IsCancelling = false;
             StartTime = Time.realtimeSinceStartup;
-            s_stageFrom = s_stageTo = s_reported = 0f;
+            s_stageFrom = s_reported = 0f;
+            s_stageTo = 1f;
             s_stageStartTime = StartTime;
 
             OnRunningChanged?.Invoke(true);
@@ -146,13 +170,20 @@ namespace SkullXrRendererNKR.App
         {
             if (!IsRunning)
             {
-                TryBegin(labelIfNew, out var root);
+                // Samodzielne wywołanie (menu kontekstowe w Edytorze) nie ma kodu, który umiałby
+                // cofnąć zmiany po przerwaniu — dlatego bez przycisku Cancel.
+                TryBegin(labelIfNew, out var root, cancellable: false);
                 return root;
             }
 
             var parent = s_stack[s_stack.Count - 1];
             var child = new Scope(parent.StageFrom, parent.StageTo);
             s_stack.Add(child);
+            // Dziecko startuje z etapem „cały swój zakres” — pełznie, dopóki samo nie wywoła Stage().
+            s_reported = Mathf.Max(s_reported, Progress);
+            s_stageFrom = Mathf.Max(child.StageFrom, s_reported);
+            s_stageTo = Mathf.Max(child.StageTo, s_stageFrom);
+            s_stageStartTime = Time.realtimeSinceStartup;
             return child;
         }
 
@@ -220,7 +251,11 @@ namespace SkullXrRendererNKR.App
                 // Koniec zakresu zagnieżdżonego: jego etap jest skończony, więc pierścień staje na jego końcu.
                 s_stack.RemoveRange(index, s_stack.Count - index);
                 s_reported = Mathf.Max(s_reported, scope.To);
-                s_stageFrom = s_stageTo = Mathf.Max(s_reported, s_stageFrom);
+                // Rodzic dalej pełznie po reszcie SWOJEGO bieżącego etapu (zamiast stanąć w miejscu).
+                var parent = s_stack[s_stack.Count - 1];
+                s_stageFrom = s_reported;
+                s_stageTo = Mathf.Max(parent.StageTo, s_stageFrom);
+                s_stageStartTime = Time.realtimeSinceStartup;
                 return;
             }
 

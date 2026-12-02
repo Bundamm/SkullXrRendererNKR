@@ -67,17 +67,30 @@ namespace SkullXrRendererNKR.UI.XR
         private static void Bootstrap()
         {
             if (FindObjectOfType<OperationIndicatorXR>(true) != null) return;
+
+            // Wzorzec przycisku Cancel: ze starego menu na dłoni, a gdy go nie ma — z nowego UI w goglach
+            // (dowolny przycisk z XRActionButton; sam komponent akcji jest z kopii usuwany w BuildCancel).
+            GameObject template = null;
             var handMenu = FindObjectOfType<HandMenuController>(true);
-            if (handMenu == null) return;
+            if (handMenu != null)
+            {
+                template = handMenu.buttonTemplate;
+                if (template == null)
+                {
+                    var button = handMenu.GetComponentInChildren<PressableButton>(true);
+                    if (button != null) template = button.gameObject;
+                }
+            }
+            if (template == null)
+            {
+                var actionButton = FindObjectOfType<XRActionButton>(true);
+                if (actionButton != null) template = actionButton.gameObject;
+            }
+            if (template == null) return;
 
             var go = new GameObject("OperationIndicatorXR");
             var indicator = go.AddComponent<OperationIndicatorXR>();
-            indicator.buttonTemplate = handMenu.buttonTemplate;
-            if (indicator.buttonTemplate == null)
-            {
-                var button = handMenu.GetComponentInChildren<PressableButton>(true);
-                if (button != null) indicator.buttonTemplate = button.gameObject;
-            }
+            indicator.buttonTemplate = template;
         }
 
         private void Start()
@@ -175,6 +188,8 @@ namespace SkullXrRendererNKR.UI.XR
 
             var go = Instantiate(buttonTemplate, root, false);
             go.name = "Btn_Cancel";
+            // Kopia przycisku z nowego UI niosłaby jego akcję (np. Undo) — Cancel ma robić tylko Cancel.
+            foreach (var action in go.GetComponentsInChildren<XRActionButton>(true)) DestroyImmediate(action);
             go.SetActive(true);
 
             if (go.transform is RectTransform rect)

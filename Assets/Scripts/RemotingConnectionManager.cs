@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using Microsoft.MixedReality.OpenXR.Remoting;
 using UnityEngine;
 using TMPro;
@@ -78,6 +79,12 @@ public class RemotingConnectionManager : MonoBehaviour
                 return;
             }
         }
+        // Gogle rozpoznają mowę w języku ustawień regionalnych PC z chwili łączenia (Microsoft OpenXR
+        // Plugin: AppRemotingSubsystem.InitializeRemoting → SetRemoteSpeechCulture(CurrentCulture)).
+        // Komendy głosowe są po angielsku, a HoloLens 2 nie rozpoznaje polskiego — na czas łączenia
+        // przełączamy kulturę na en-US i przywracamy ją po połączeniu lub błędzie, żeby reszta
+        // aplikacji (np. format liczb) się nie zmieniła.
+        UseSpeechCultureForConnect();
         AppRemoting.StartConnectingToPlayer(RemotingConf);
 
         Debug.Log($"Próba połączenia z: {targetIP}...");
@@ -107,8 +114,31 @@ public class RemotingConnectionManager : MonoBehaviour
         AppRemoting.Disconnect();
     }
 
+    private CultureInfo _savedCulture, _savedDefaultCulture;
+    private bool _cultureOverridden;
+
+    private void UseSpeechCultureForConnect()
+    {
+        if (_cultureOverridden) return;
+        _savedCulture = CultureInfo.CurrentCulture;
+        _savedDefaultCulture = CultureInfo.DefaultThreadCurrentCulture;
+        var english = new CultureInfo("en-US");
+        CultureInfo.CurrentCulture = english;
+        CultureInfo.DefaultThreadCurrentCulture = english;
+        _cultureOverridden = true;
+    }
+
+    private void RestoreCulture()
+    {
+        if (!_cultureOverridden) return;
+        CultureInfo.CurrentCulture = _savedCulture;
+        CultureInfo.DefaultThreadCurrentCulture = _savedDefaultCulture;
+        _cultureOverridden = false;
+    }
+
     private void OnConnected()
     {
+        RestoreCulture();
         Debug.Log("Połączono pomyślnie!");
         if (connectionCheckText != null) connectionCheckText.text = "Connected";
         OnConnectionStateChanged?.Invoke();
@@ -116,6 +146,7 @@ public class RemotingConnectionManager : MonoBehaviour
 
     private void OnDisconnected(DisconnectReason reason)
     {
+        RestoreCulture();
         Debug.LogError($"Połączenie przerwane. Powód: {reason}");
         // Pole tekstowe jest opcjonalne (panel operatora pokazuje stan po swojemu) — bez tej straży
         // każde rozłączenie bez podpiętego pola kończyło się dodatkowym wyjątkiem w logu.

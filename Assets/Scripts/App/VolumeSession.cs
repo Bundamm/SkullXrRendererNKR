@@ -67,6 +67,8 @@ namespace SkullXrRendererNKR.App
         public event Action<string> OnScanChanged;
         /// <summary>Wynik kliknięcia narzędziem diagnostycznym (tekst gotowy do pokazania).</summary>
         public event Action<string> OnInspectReport;
+        /// <summary>Zmieniła się blokada położenia (Lock all albo lock pojedynczego obiektu).</summary>
+        public event Action OnLockChanged;
         /// <summary>Trwa długa operacja — z dowolnego źródła (panel, menu na dłoni, kliknięcie w model).</summary>
         public bool IsBusy => LongOperation.IsRunning;
         public string StatusMessage { get; private set; } = string.Empty;
@@ -663,7 +665,40 @@ namespace SkullXrRendererNKR.App
 
         public void ResetModelPosition()
         {
+            // Blokada ma gwarantować, że NIC nie zmieni położenia — także przycisk „wyśrodkuj”.
+            var main = objectManager != null ? objectManager.FindTarget(0) : null;
+            if (LockAll || (main != null && main.Locked))
+            {
+                SetStatus("Unlock the model to reset its position.");
+                return;
+            }
             if (dicomData != null) dicomData.ResetPosition();
+        }
+
+        /// <summary>
+        /// Lock all: żaden obiekt nie da się przesunąć, obrócić ani przeskalować, dopóki blokada
+        /// nie zostanie zdjęta. Stan trzyma VolumePicker, bo to on co klatkę włącza i wyłącza
+        /// uchwyty obiektów; warstwy UI (panel PC, menu w goglach) czytają go stąd.
+        /// </summary>
+        public bool LockAll
+        {
+            get => volumePicker != null && volumePicker.LockAll;
+            set
+            {
+                if (volumePicker == null || volumePicker.LockAll == value) return;
+                volumePicker.LockAll = value;
+                SetStatus(value ? "All objects locked in place." : "Objects unlocked.");
+                OnLockChanged?.Invoke();
+            }
+        }
+
+        public bool IsTargetLocked(Helpers.VolumeRenderTarget target) => target != null && target.Locked;
+
+        public void SetTargetLocked(Helpers.VolumeRenderTarget target, bool locked)
+        {
+            if (target == null || target.Locked == locked) return;
+            target.Locked = locked;
+            OnLockChanged?.Invoke();
         }
 
         public void SetTargetVisible(Helpers.VolumeRenderTarget target, bool visible)

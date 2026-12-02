@@ -34,6 +34,11 @@ namespace Helpers
         // (SetBinAligned), żeby nie miał WŁASNEGO, nakładającego się na czaszkę uchwytu —
         // porusza/obraca się wtedy WYŁĄCZNIE przez uchwyt czaszki (jest jej dzieckiem w hierarchii).
         public bool SuppressOwnHandle;
+        // Lock per obiekt: gdy true, obiektu nie da się przesunąć, obrócić ani przeskalować (ani
+        // dłonią w narzędziu Move, ani myszą). Cięcie i wskazywanie działają dalej — blokada dotyczy
+        // wyłącznie położenia, żeby ułożony "na referencję" model nie przestawiał się przy pracy.
+        // Globalny odpowiednik: VolumePicker.LockAll.
+        public bool Locked;
         // Czy ten obiekt jest koszem (celem cięć) — i czyim. Kosz nie jest osobną kategorią w masce
         // własności: to zwykły obiekt z własnym OwnerId, więc da się go pickować, ciąć i wydzielać
         // z niego kawałki dokładnie tak jak z czaszki. Patrz VolumeObjectManager.GetOrCreateCutBinFor.

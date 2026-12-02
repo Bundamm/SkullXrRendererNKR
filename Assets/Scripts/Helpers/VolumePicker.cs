@@ -12,7 +12,11 @@ namespace Helpers
         Cut,
         RemoveIsland,
         TunnelCut, // Wycina "na wylot" wzdłuż promienia patrzenia w miejscu dotknięcia — jedno kliknięcie = od razu trwałe cięcie.
-        Inspect // Diagnostyka: klik loguje surowe HU/etykietę/stan cięcia w miejscu kliknięcia, NIC nie zmienia.
+        Inspect, // Diagnostyka: klik loguje surowe HU/etykietę/stan cięcia w miejscu kliknięcia, NIC nie zmienia.
+        // Nowe wartości dopisane NA KOŃCU — scena i prefaby zapisują tryb jako liczbę, więc wstawienie
+        // w środek po cichu zmieniłoby zapisane narzędzie (np. Inspect stałby się czymś innym).
+        Move,        // JEDYNE narzędzie, w którym obiekty da się chwycić, przesunąć, obrócić i przeskalować (dłoń: uchwyty MRTK, mysz: przeciąganie). Pick tylko wybiera.
+        RemoveObject // Klik usuwa (chowa do kosza) cały fizycznie odłączony obiekt pod kursorem — dawna „magiczna gumka” myszy, teraz także w goglach.
     }
 
     /// <summary>
@@ -48,8 +52,17 @@ namespace Helpers
 
         private bool _isRegenerating = false;
 
+        // Tunel liczy się w tle (RunOnThreadPool) i pisze do pieceOwnerMask. Dopóki trwa, nie wolno
+        // startować segmentacji (jej joby czytają tę samą tablicę → InvalidOperationException
+        // z systemu bezpieczeństwa jobów) ani kolejnego tunelu (dwa wątki na jednej masce i jednym
+        // kroku historii).
+        private bool _tunnelInFlight = false;
+
         [Header("Tools Settings")]
         public ToolMode CurrentMode = ToolMode.Picker;
+
+        [Tooltip("Lock all: żaden obiekt nie daje się przesunąć, obrócić ani przeskalować (dłonią ani myszą). Cięcie i wskazywanie działają dalej. Sterowane z UI przez VolumeSession.LockAll.")]
+        public bool LockAll = false;
 
         [Tooltip("Rozmiar pędzla (w mm) dla narzędzia Cut oraz promień otworu dla TunnelCut")]
         public float BrushRadiusMM = 5f;
@@ -120,6 +133,7 @@ namespace Helpers
         private void OnTargetRemoved(VolumeRenderTarget target)
         {
             if (target?.Collider != null) _colliderToTarget.Remove(target.Collider);
+            if (_pickAnchorTarget == target) _pickAnchorTarget = null;
             if (_activeBrushTarget == target) { _activeBrushTarget = null; _activeInteractor = null; }
         }
 
@@ -163,9 +177,6 @@ namespace Helpers
 
             target.BrushProxy = proxy;
 
-            if (target.Manipulator != null)
-                target.Manipulator.selectEntered.AddListener(args => OnSelectEnteredManipulator(args, target));
-
             Debug.Log($"[VolumePicker] Zainicjalizowano obiekt '{target.DisplayName}' (właściciel {target.OwnerId}).");
         }
 
@@ -181,7 +192,10 @@ namespace Helpers
             // Przełączanie stanów (ObjectManipulator+BoundsControl vs BrushProxy) — PER OBIEKT, i
             // niewidoczne obiekty (VolumeObjectManager.SetVisible) są zawsze wyłączone z obu, żeby
             // schowany obiekt nie dał się złapać/wyceliować promieniem.
-            bool isPicker = (CurrentMode == ToolMode.Picker);
+            // Uchwyty istnieją tylko w narzędziu Move. Dawniej żyły w Pick, przez co ten sam pinch
+            // znaczył „wybierz” albo „chwyć i przesuń”, a rączki BoundsControl wisiały przy modelu
+            // przy każdym wskazywaniu. Teraz Pick (i każde inne narzędzie) idzie przez BrushProxy.
+            bool isMove = (CurrentMode == ToolMode.Move);
             for (int i = 0; i < targets.Count; i++)
             {
                 var target = targets[i];
@@ -189,7 +203,9 @@ namespace Helpers
                 // SetBinAligned) jest sparentowany pod nią i porusza/obraca się WYŁĄCZNIE
                 // przez jej własny uchwyt — własny Manipulator/BoundsControl Kosza musi zostać
                 // wyłączony, inaczej dwa nakładające się na siebie uchwyty myliłyby użytkownika.
-                bool manipEnabled = isPicker && target.Visible && !target.SuppressOwnHandle;
+                // Lock (globalny albo tego obiektu) wyłącza uchwyty także w Move — ułożony model ma
+                // stać w miejscu, dopóki ktoś świadomie go nie odblokuje.
+                bool manipEnabled = isMove && target.Visible && !target.SuppressOwnHandle && !IsPositionLocked(target);
                 if (target.Manipulator != null && target.Manipulator.enabled != manipEnabled)
                     target.Manipulator.enabled = manipEnabled;
                 if (target.BoundsControl != null && target.BoundsControl.enabled != manipEnabled)
@@ -202,7 +218,7 @@ namespace Helpers
                 if (target.BoundsVisuals != null && target.BoundsVisuals.activeSelf != manipEnabled)
                     target.BoundsVisuals.SetActive(manipEnabled);
 
-                bool brushEnabled = !isPicker && target.Visible;
+                bool brushEnabled = !isMove && target.Visible;
                 if (target.BrushProxy != null && target.BrushProxy.activeSelf != brushEnabled)
                     target.BrushProxy.SetActive(brushEnabled);
             }
@@ -412,7 +428,8 @@ namespace Helpers
 
         private void UpdateAimingCursor()
         {
-            if (!ShowAimingCursor || _dicomData == null)
+            // W Move nie ma czym celować w woksele — pierścień zasięgu tylko by mylił.
+            if (!ShowAimingCursor || _dicomData == null || CurrentMode == ToolMode.Move)
             {
                 _cursor?.Hide();
                 return;
@@ -453,6 +470,7 @@ namespace Helpers
                 ToolMode.Cut => AimingCursor.ColorCut,
                 ToolMode.TunnelCut => AimingCursor.ColorCut,
                 ToolMode.RemoveIsland => AimingCursor.ColorErase,
+                ToolMode.RemoveObject => AimingCursor.ColorCut,
                 ToolMode.Picker => AimingCursor.ColorPick,
                 _ => AimingCursor.ColorInactive
             };
@@ -654,7 +672,8 @@ namespace Helpers
         private bool IsBrushCurrentlyHeld()
         {
             if (_activeInteractor != null) return true;
-            if (Mouse.current != null && (Mouse.current.leftButton.isPressed || Mouse.current.rightButton.isPressed)) return true;
+            // Tylko lewy przycisk maluje; prawy to kamera i nie może wstrzymywać przeliczenia struktur.
+            if (Mouse.current != null && Mouse.current.leftButton.isPressed) return true;
             return false;
         }
 
@@ -676,52 +695,151 @@ namespace Helpers
             _dicomData.VolumeHu[index] >= _dicomData.morphThresholdHU &&
             _dicomData.GetMaskLabelSize(label) >= _dicomData.MinLegitBoneIslandVoxels;
 
-        private void OnSelectEnteredManipulator(SelectEnterEventArgs args, VolumeRenderTarget target)
+        /// <summary>
+        /// Czy położenie obiektu jest zablokowane (Lock all albo lock tego obiektu). Dotyczy wyłącznie
+        /// przesuwania, obracania i skalowania — narzędzia na wokselach działają dalej.
+        /// </summary>
+        public bool IsPositionLocked(VolumeRenderTarget target) => LockAll || (target != null && target.Locked);
+
+        /// <summary>
+        /// Narzędzia „jednego kliknięcia” (Pick, Inspect, Remove object) — w goglach wywoływane
+        /// pinchem na BrushProxy, tak samo jak start pociągnięcia pędzlem.
+        /// </summary>
+        private static bool IsSingleClickMode(ToolMode mode) =>
+            mode == ToolMode.Picker || mode == ToolMode.Inspect || mode == ToolMode.RemoveObject;
+
+        /// <summary>
+        /// Pick: wybiera wyspę pod trafionym wokselem. Wspólne dla myszy i gogli — dawniej były to dwie
+        /// kopie tej samej logiki (OnSelectEnteredManipulator i gałąź Picker w HandleMouseInput).
+        /// </summary>
+        // Miejsce ostatniego wskazania Pickiem — w przestrzeni lokalnej obiektu, żeby pasek przy strukturze
+        // (UI.XR.XRContextBar) podążał za modelem, gdy ten jest przesuwany.
+        private VolumeRenderTarget _pickAnchorTarget;
+        private Vector3 _pickAnchorLocal;
+
+        /// <summary>
+        /// Punkt na powierzchni modelu, który ostatnio wskazano Pickiem (świat). false, gdy nic nie jest
+        /// wskazane albo obiekt zniknął lub jest schowany.
+        /// </summary>
+        public bool TryGetPickAnchor(out Vector3 world)
         {
-            if (CurrentMode != ToolMode.Picker) return;
-            if (!target.Visible) return;
-            // Blokada kliknięć w model w trakcie długiej operacji. Przesuwanie/obracanie modelu
-            // (ten sam chwyt) działa dalej — blokujemy tylko akcję narzędzia.
-            if (LongOperation.IsRunning) return;
+            world = Vector3.zero;
+            if (_pickAnchorTarget == null || _pickAnchorTarget.ProxyTransform == null || !_pickAnchorTarget.Visible) return false;
+            if (_dicomData == null || !_dicomData.morphPickedVoxel.HasValue) return false;
+            world = _pickAnchorTarget.ProxyTransform.TransformPoint(_pickAnchorLocal);
+            return true;
+        }
 
-            Vector3 origin = args.interactorObject.transform.position;
-            Vector3 hitPoint = origin;
+        private void StorePickAnchor(VolumeRenderTarget target, Vector3 rayOrigin, Vector3 rayHitPoint)
+        {
+            Vector3 direction = (rayHitPoint - rayOrigin).normalized;
+            Vector3 point = rayHitPoint;
+            if (direction.sqrMagnitude > 0f &&
+                TryRaycastVisibleSurface(new Ray(rayOrigin, direction), out Vector3 surface, out _, out VolumeRenderTarget hitTarget) &&
+                hitTarget == target)
+                point = surface;
+            _pickAnchorTarget = target;
+            _pickAnchorLocal = target.ProxyTransform.InverseTransformPoint(point);
+        }
 
-            if (args.interactorObject is UnityEngine.XR.Interaction.Toolkit.Interactors.XRRayInteractor rayInteractor && rayInteractor.TryGetCurrent3DRaycastHit(out RaycastHit hit))
+        private void PickAt(VolumeRenderTarget target, Vector3 rayOrigin, Vector3 rayHitPoint, string source)
+        {
+            var voxelHit = PerformRaymarchCore(target, rayOrigin, rayHitPoint);
+            if (voxelHit.HasValue) StorePickAnchor(target, rayOrigin, rayHitPoint);
+            if (!voxelHit.HasValue)
             {
-                hitPoint = hit.point;
+                Debug.LogWarning($"[VolumePicker] Picker ({source}): promień NIE trafił w żaden woksel (raymarch nie znalazł dopasowania w bryle wolumenu).");
+                return;
             }
 
-            var voxelHit = PerformRaymarchCore(target, origin, hitPoint);
-            if (voxelHit.HasValue)
-            {
-                int index = VolumeSpaceTransform.GetFlatIndex(voxelHit.Value, _dicomData.Width, _dicomData.Height);
-                // Przed pierwszym "Wygeneruj Maskę" (albo tuż po Reset/regeneracji w locie) maskLabels
-                // bywa jeszcze nieutworzone (NativeArray o Length==0) — bez tej straży indeksowanie
-                // rzucało IndexOutOfRangeException zamiast po prostu potraktować woksel jak "bez etykiety
-                // kostnej" i przejść ścieżką topologiczną (PickAccessoryIslandAt) niżej.
-                byte label = _dicomData.maskLabels.IsCreated ? _dicomData.maskLabels[index] : (byte)0;
+            int index = VolumeSpaceTransform.GetFlatIndex(voxelHit.Value, _dicomData.Width, _dicomData.Height);
+            // Przed pierwszym "Wygeneruj Maskę" (albo tuż po Reset/regeneracji w locie) maskLabels
+            // bywa jeszcze nieutworzone (NativeArray o Length==0) — bez tej straży indeksowanie
+            // rzucało IndexOutOfRangeException zamiast po prostu potraktować woksel jak "bez etykiety
+            // kostnej" i przejść ścieżką topologiczną (PickAccessoryIslandAt) niżej.
+            byte label = _dicomData.maskLabels.IsCreated ? _dicomData.maskLabels[index] : (byte)0;
 
-                if (IsLegitBoneLabel(label, index))
-                {
-                    Debug.Log($"[VolumePicker] Picker znalazł wyspę: {label} (Woksel: {voxelHit.Value}, obiekt: {target.DisplayName})");
-                    _dicomData.morphMaskToKeep = label;
-                    _dicomData.morphPickedVoxel = voxelHit.Value;
-                    _dicomData.morphPickedVoxelOwnerId = target.OwnerId;
-                    _dicomData.morphNegateMask = false;
-                }
-                else
-                {
-                    // Patrz komentarz w HandleMouseInput (branch Picker) — realny, widoczny materiał bez
-                    // etykiety kostnej: liczymy topologiczną izolację akcesorium zamiast ignorować trafienie.
-                    Debug.Log($"[VolumePicker] Picker (XR) trafił w obiekt bez etykiety kostnej (Woksel: {voxelHit.Value}, obiekt: {target.DisplayName}) — izoluję akcesorium.");
-                    _dicomData.PickAccessoryIslandAt(voxelHit.Value, target.OwnerId);
-                }
+            if (IsLegitBoneLabel(label, index))
+            {
+                Debug.Log($"[VolumePicker] Picker ({source}) znalazł wyspę: {label} (Woksel: {voxelHit.Value}, obiekt: {target.DisplayName})");
+                _dicomData.morphMaskToKeep = label;
+                _dicomData.morphPickedVoxel = voxelHit.Value;
+                _dicomData.morphPickedVoxelOwnerId = target.OwnerId;
+                _dicomData.morphNegateMask = false;
+            }
+            else
+            {
+                // Trafiony materiał jest realny i widoczny (patrz PerformRaymarchCore), ale bez
+                // PRAWDZIWEJ etykiety kostnej (label==0, albo label>0 lecz to za mała drobina
+                // szumu CT — patrz IsLegitBoneLabel) — typowo akcesorium (maseczka, korek, łóżko
+                // skanera) o gęstości poniżej Morph Threshold HU. Liczymy CZYSTO TOPOLOGICZNY
+                // komponent (morphErosionRadius odcina erozją cienkie mostki skóry PRZED
+                // CCL), żeby wyizolować je jako JEDNĄ spójną całość, odrębną od stykającej się
+                // skóry (patrz PickAccessoryIslandAt).
+                Debug.Log($"[VolumePicker] Picker ({source}) trafił w obiekt bez etykiety kostnej (Woksel: {voxelHit.Value}, obiekt: {target.DisplayName}) — izoluję akcesorium.");
+                _dicomData.PickAccessoryIslandAt(voxelHit.Value, target.OwnerId);
+            }
+        }
+
+        /// <summary>
+        /// Remove object: chowa do kosza CAŁY fizycznie odłączony obiekt pod kursorem (dawna
+        /// „magiczna gumka” myszy). Wspólne dla myszy i gogli.
+        /// </summary>
+        private void RemoveObjectAt(VolumeRenderTarget target, Vector3 rayOrigin, Vector3 rayHitPoint)
+        {
+            // Celowo NIE używa maskLabels (liczonych przy WYSOKIM progu segmentacji kości) — obiekt
+            // o zmiennej wewnętrznej gęstości (np. gąbczasty materiał z gęstszym rdzeniem) byłby tam
+            // widoczny tylko częściowo, więc usuwanie działałoby "warstwami". Zamiast tego: znajdź
+            // dowolny realny woksel pod kursorem (tu próg służy WYŁĄCZNIE do znalezienia SEEDA),
+            // a LoadDicomData.RemoveConnectedObjectAt policzy łączność OD NOWA (czysto topologicznie,
+            // morphErosionRadius odcina erozją cienkie mostki skóry PRZED liczeniem łączności) i usunie
+            // CAŁY fizycznie odłączony obiekt naraz — albo odmówi, jeśli seed leży w głównej strukturze.
+            var scan = ScanRayFull(target, rayOrigin, rayHitPoint);
+            // WAŻNE: pomijamy woksele, które już NIE należą do celowanego obiektu (schowane do
+            // Kosza albo wydzielone gdzie indziej) — inaczej promień może "trafić" w coś, co
+            // technicznie ma wysoką gęstość w surowych danych, ale jest już niewidoczne na TYM
+            // obiekcie.
+            var seedVoxel = scan?.FirstVoxelAboveAndUncut(_dicomData.VisibleMaterialThresholdHU, v =>
+            {
+                int idx = VolumeSpaceTransform.GetFlatIndex(v, _dicomData.Width, _dicomData.Height);
+                return _dicomData.pieceOwnerMask.IsCreated && _dicomData.pieceOwnerMask[idx] != target.OwnerId;
+            });
+            if (seedVoxel.HasValue)
+            {
+                Debug.Log($"[VolumePicker] Remove object: usuwam cały odłączony obiekt od woksela {seedVoxel.Value} (obiekt: {target.DisplayName}).");
+                _dicomData.RemoveConnectedObjectAt(seedVoxel.Value, target.OwnerId);
+            }
+            else
+            {
+                Debug.LogWarning("[VolumePicker] Remove object: promień nie trafił w żaden widoczny materiał.");
             }
         }
 
         private void OnSelectEnteredProxy(SelectEnterEventArgs args, VolumeRenderTarget target)
         {
+            if (IsSingleClickMode(CurrentMode))
+            {
+                // Jedno kliknięcie = jedna akcja w chwili pinchu; nie zostawiamy „trzymanego” pędzla.
+                // Blokada kliknięć w model w trakcie długiej operacji (patrz App.LongOperation).
+                if (LongOperation.IsRunning || !target.Visible) return;
+
+                Vector3 origin = args.interactorObject.transform.position;
+                Vector3 hitPoint = origin;
+                if (args.interactorObject is UnityEngine.XR.Interaction.Toolkit.Interactors.XRRayInteractor rayInteractor &&
+                    rayInteractor.TryGetCurrent3DRaycastHit(out RaycastHit hit))
+                {
+                    hitPoint = hit.point;
+                }
+
+                switch (CurrentMode)
+                {
+                    case ToolMode.Picker: PickAt(target, origin, hitPoint, "XR"); break;
+                    case ToolMode.Inspect: InspectVoxelAtCursor(target, origin, hitPoint); break;
+                    case ToolMode.RemoveObject: RemoveObjectAt(target, origin, hitPoint); break;
+                }
+                return;
+            }
+
             _activeInteractor = args.interactorObject;
             _activeBrushTarget = target;
             // Pierwszy tunel (w trybie TunnelCut) odpali się automatycznie w najbliższej klatce
@@ -777,9 +895,10 @@ namespace Helpers
 
         private async Cysharp.Threading.Tasks.UniTaskVoid RegenerateMorphologyAsync()
         {
-            if (!LongOperation.TryBegin("Calculating structures…", out var operation))
+            if (_tunnelInFlight || !LongOperation.TryBegin("Calculating structures…", out var operation))
             {
-                // Coś innego właśnie wystartowało — spróbujemy ponownie po jego zakończeniu.
+                // Coś innego właśnie trwa (inna operacja albo tunel w tle) — spróbujemy ponownie
+                // po jego zakończeniu.
                 _needsMorphologyUpdate = true;
                 _isRegenerating = false;
                 return;
@@ -850,19 +969,135 @@ namespace Helpers
             return found;
         }
 
+        // --- Move myszą (panel operatora na PC) ---
+        [Header("Move (mysz, PC)")]
+        [Tooltip("Stopnie obrotu na piksel przeciągnięcia Shift + lewy przycisk myszy w narzędziu Move.")]
+        public float MouseRotateDegreesPerPixel = 0.3f;
+
+        [Tooltip("Zmiana skali na jeden „ząbek” kółka myszy z wciśniętym Ctrl w narzędziu Move (0.1 = 10%).")]
+        public float MouseScalePerNotch = 0.1f;
+
+        private VolumeRenderTarget _mouseMoveTarget;
+        private Vector2 _mouseMoveLast;
+        private float _mouseMoveDepth;
+        private bool _mouseMoveRotating;
+
+        /// <summary>
+        /// Transform, który faktycznie przesuwa uchwyt obiektu — ten sam, którym rusza dłoń w goglach,
+        /// żeby mysz i dłoń przestawiały dokładnie to samo.
+        /// </summary>
+        private static Transform MoveHost(VolumeRenderTarget target)
+        {
+            if (target.Manipulator != null)
+                return target.Manipulator.HostTransform != null ? target.Manipulator.HostTransform : target.Manipulator.transform;
+            return target.ProxyTransform;
+        }
+
+        /// <summary>
+        /// Narzędzie Move na PC: lewy przycisk przesuwa obiekt w płaszczyźnie ekranu, Shift + lewy obraca
+        /// go wokół jego środka, Ctrl + kółko skaluje. Prawy i środkowy przycisk oraz samo kółko należą
+        /// do kamery (DesktopCameraController). Obiekt wybiera się w chwili naciśnięcia (ten, w który
+        /// celuje mysz). Lock (globalny i per obiekt) blokuje wszystko, tak jak uchwyty w goglach.
+        /// Działa także w trakcie długiej operacji — tak samo jak przesuwanie dłonią.
+        /// </summary>
+        private void HandleMouseMove()
+        {
+            var mouse = Mouse.current;
+            Vector2 pos = mouse.position.ReadValue();
+
+            if (_mouseMoveTarget != null)
+            {
+                bool held = mouse.leftButton.isPressed;
+                var host = MoveHost(_mouseMoveTarget);
+                if (!held || host == null || !_mouseMoveTarget.Visible || IsPositionLocked(_mouseMoveTarget))
+                {
+                    _mouseMoveTarget = null;
+                    return;
+                }
+
+                Vector2 delta = pos - _mouseMoveLast;
+                _mouseMoveLast = pos;
+                if (delta.sqrMagnitude < 0.0001f) return;
+
+                if (_mouseMoveRotating)
+                {
+                    Vector3 pivot = _mouseMoveTarget.Collider != null ? _mouseMoveTarget.Collider.bounds.center : host.position;
+                    Transform cam = _mainCamera.transform;
+                    host.RotateAround(pivot, cam.up, -delta.x * MouseRotateDegreesPerPixel);
+                    host.RotateAround(pivot, cam.right, delta.y * MouseRotateDegreesPerPixel);
+                }
+                else
+                {
+                    Vector3 from = _mainCamera.ScreenToWorldPoint(new Vector3(pos.x - delta.x, pos.y - delta.y, _mouseMoveDepth));
+                    Vector3 to = _mainCamera.ScreenToWorldPoint(new Vector3(pos.x, pos.y, _mouseMoveDepth));
+                    host.position += to - from;
+                }
+                return;
+            }
+
+            if (IsPointerOverUI()) return;
+
+            var keyboard = Keyboard.current;
+            bool shift = keyboard != null && keyboard.shiftKey.isPressed;
+            bool ctrl = keyboard != null && keyboard.ctrlKey.isPressed;
+            bool leftDown = mouse.leftButton.wasPressedThisFrame;
+            // Samo kółko przybliża kamerę — model skaluje dopiero Ctrl + kółko.
+            float scroll = ctrl ? mouse.scroll.ReadValue().y : 0f;
+            if (!leftDown && Mathf.Abs(scroll) < 0.01f) return;
+
+            Ray ray = _mainCamera.ScreenPointToRay(pos);
+            if (!TryResolveTarget(ray, out RaycastHit hit, out VolumeRenderTarget target)) return;
+            // Kosz nałożony na źródło nie ma własnego uchwytu — rusza się razem z obiektem źródłowym.
+            if (target.SuppressOwnHandle) return;
+            if (IsPositionLocked(target)) return;
+            var targetHost = MoveHost(target);
+            if (targetHost == null) return;
+
+            if (leftDown)
+            {
+                _mouseMoveTarget = target;
+                _mouseMoveRotating = shift;
+                _mouseMoveLast = pos;
+                // Głębokość punktu chwycenia — obiekt przesuwa się w płaszczyźnie przez ten punkt,
+                // więc „przykleja się” do kursora niezależnie od tego, jak daleko stoi.
+                _mouseMoveDepth = Vector3.Dot(hit.point - _mainCamera.transform.position, _mainCamera.transform.forward);
+                return;
+            }
+
+            // Windows zgłasza zwykle 120 jednostek na ząbek kółka, ale część sterowników i wersji Input
+            // System podaje ±1 — liczymy co najmniej jeden ząbek, żeby oba warianty działały.
+            float notches = Mathf.Sign(scroll) * Mathf.Max(1f, Mathf.Abs(scroll) / 120f);
+            float factor = Mathf.Pow(1f + Mathf.Max(MouseScalePerNotch, 0.001f), notches);
+            Vector3 scaled = targetHost.localScale * factor;
+            // Granice chronią przed „zgubieniem” modelu (mikroskopijny albo większy niż pokój).
+            if (scaled.x < 0.02f || scaled.x > 20f) return;
+            Vector3 center = target.Collider != null ? target.Collider.bounds.center : targetHost.position;
+            // Skalowanie względem środka bryły, żeby model nie „uciekał” spod kursora.
+            targetHost.position = center + (targetHost.position - center) * factor;
+            targetHost.localScale = scaled;
+        }
+
         private void HandleMouseInput()
         {
-            // Blokada kliknięć w model w trakcie długiej operacji (patrz App.LongOperation).
-            if (LongOperation.IsRunning) return;
-            if (IsPointerOverUI()) return;
             if (Mouse.current == null) return;
             if (_mainCamera == null) return;
 
+            if (CurrentMode == ToolMode.Move)
+            {
+                HandleMouseMove();
+                return;
+            }
+            _mouseMoveTarget = null;
+
+            // Blokada kliknięć w model w trakcie długiej operacji (patrz App.LongOperation).
+            if (LongOperation.IsRunning) return;
+            if (IsPointerOverUI()) return;
+
+            // Tylko lewy przycisk: prawy (rozglądanie się) i środkowy (przesuwanie widoku) należą do
+            // kamery na PC — patrz UI.Desktop.DesktopCameraController.
             bool leftClickDown = Mouse.current.leftButton.wasPressedThisFrame;
             bool leftClick = Mouse.current.leftButton.isPressed;
-            bool rightClick = Mouse.current.rightButton.isPressed;
             bool leftClickUp = Mouse.current.leftButton.wasReleasedThisFrame;
-            bool rightClickUp = Mouse.current.rightButton.wasReleasedThisFrame;
 
             if (leftClickDown && CurrentMode == ToolMode.Inspect)
             {
@@ -896,92 +1131,28 @@ namespace Helpers
             {
                 Ray ray = _mainCamera.ScreenPointToRay(Mouse.current.position.ReadValue());
                 if (TryResolveTarget(ray, out RaycastHit hit, out VolumeRenderTarget target))
-                {
-                    var voxelHit = PerformRaymarchCore(target, ray.origin, hit.point);
-                    if (voxelHit.HasValue)
-                    {
-                        int index = VolumeSpaceTransform.GetFlatIndex(voxelHit.Value, _dicomData.Width, _dicomData.Height);
-                        // Patrz komentarz w OnSelectEnteredManipulator — maskLabels może jeszcze nie istnieć.
-                        byte label = _dicomData.maskLabels.IsCreated ? _dicomData.maskLabels[index] : (byte)0;
-                        if (IsLegitBoneLabel(label, index))
-                        {
-                            Debug.Log($"[VolumePicker] Myszka wyizolowała wyspę: {label} (Woksel: {voxelHit.Value}, obiekt: {target.DisplayName})");
-                            _dicomData.morphMaskToKeep = label;
-                            _dicomData.morphPickedVoxel = voxelHit.Value;
-                            _dicomData.morphPickedVoxelOwnerId = target.OwnerId;
-                            _dicomData.morphNegateMask = false;
-                        }
-                        else
-                        {
-                            // Trafiony materiał jest realny i widoczny (patrz PerformRaymarchCore), ale bez
-                            // PRAWDZIWEJ etykiety kostnej (label==0, albo label>0 lecz to za mała drobina
-                            // szumu CT — patrz IsLegitBoneLabel) — typowo akcesorium (maseczka, korek, łóżko
-                            // skanera) o gęstości poniżej Morph Threshold HU. Liczymy CZYSTO TOPOLOGICZNY
-                            // komponent (morphErosionRadius odcina erozją cienkie mostki skóry PRZED
-                            // CCL), żeby wyizolować je jako JEDNĄ spójną całość, odrębną od stykającej się
-                            // skóry (patrz PickAccessoryIslandAt).
-                            Debug.Log($"[VolumePicker] Myszka trafiła w obiekt bez etykiety kostnej (Woksel: {voxelHit.Value}, obiekt: {target.DisplayName}) — izoluję akcesorium.");
-                            _dicomData.PickAccessoryIslandAt(voxelHit.Value, target.OwnerId);
-                        }
-                    }
-                    else
-                    {
-                        Debug.LogWarning("[VolumePicker] Picker: promień z kliknięcia NIE trafił w żaden woksel (raymarch nie znalazł dopasowania w bryle wolumenu).");
-                    }
-                }
+                    PickAt(target, ray.origin, hit.point, "mysz");
             }
-            else if (leftClickDown && CurrentMode == ToolMode.RemoveIsland)
+            else if (leftClickDown && CurrentMode == ToolMode.RemoveObject)
             {
-                // RemoveIsland celowo NIE używa maskLabels (liczonych przy WYSOKIM progu segmentacji
-                // kości) — obiekt o zmiennej wewnętrznej gęstości (np. gąbczasty materiał z gęstszym
-                // rdzeniem) byłby tam widoczny tylko częściowo, więc usuwanie działałoby "warstwami".
-                // Zamiast tego: znajdź dowolny realny woksel pod kursorem (Auto Strip Threshold HU tu
-                // służy WYŁĄCZNIE do znalezienia SEEDA pod kursorem — łapie dosłownie wszystko poza
-                // powietrzem, żeby trafić w cokolwiek widocznego), a LoadDicomData.RemoveConnectedObjectAt
-                // policzy łączność OD NOWA (czysto topologicznie, bez pasma gęstości wokół seeda —
-                // morphErosionRadius odcina erozją cienkie mostki skóry PRZED liczeniem łączności,
-                // więc kontakt przez samą skórę się nie liczy) i usunie CAŁY fizycznie odłączony obiekt
-                // naraz — albo odmówi, jeśli seed leży w głównej strukturze.
                 Ray ray = _mainCamera.ScreenPointToRay(Mouse.current.position.ReadValue());
                 if (TryResolveTarget(ray, out RaycastHit hit, out VolumeRenderTarget target))
-                {
-                    var scan = ScanRayFull(target, ray.origin, hit.point);
-                    // WAŻNE: pomijamy woksele, które już NIE należą do celowanego obiektu (schowane do
-                    // Kosza albo wydzielone gdzie indziej) — inaczej promień może "trafić" w coś, co
-                    // technicznie ma wysoką gęstość w surowych danych, ale jest już niewidoczne na TYM
-                    // obiekcie, więc FindComponentContainingSeedAsync słusznie nie przypisze mu żadnej
-                    // wyspy i operacja nic nie schowa (dokładnie ten bug, który już raz naprawiono dla
-                    // dawnego userCutsMask).
-                    var seedVoxel = scan?.FirstVoxelAboveAndUncut(_dicomData.VisibleMaterialThresholdHU, v =>
-                    {
-                        int idx = VolumeSpaceTransform.GetFlatIndex(v, _dicomData.Width, _dicomData.Height);
-                        return _dicomData.pieceOwnerMask.IsCreated && _dicomData.pieceOwnerMask[idx] != target.OwnerId;
-                    });
-                    if (seedVoxel.HasValue)
-                    {
-                        Debug.Log($"[VolumePicker] Magiczna gumka: usuwam cały odłączony obiekt od woksela {seedVoxel.Value} (obiekt: {target.DisplayName}).");
-                        _dicomData.RemoveConnectedObjectAt(seedVoxel.Value, target.OwnerId);
-                    }
-                    else
-                    {
-                        Debug.LogWarning("[VolumePicker] Magiczna gumka: promień nie trafił w żaden materiał powyżej Auto Strip Threshold HU.");
-                    }
-                }
+                    RemoveObjectAt(target, ray.origin, hit.point);
             }
-            else if ((leftClick || rightClick) && CurrentMode == ToolMode.Cut)
+            else if (leftClick && IsContinuousBrushMode(CurrentMode))
             {
-                // Ciągłe malowanie myszką: tylko Cut (tak było już wcześniej — RemoveIsland
-                // działa myszką jako pojedynczy klik "usuń całą wyspę", nie pędzel; TunnelCut
-                // ma własny, throttlowany branch obsłużony wyżej, wspierający też przytrzymanie).
+                // Ciągłe malowanie myszką: Cut (wycina) i Restore (przywraca) — tak samo jak dłonią
+                // w goglach. Dawniej Restore myszką był kliknięciem „usuń cały obiekt”; ta akcja jest
+                // teraz osobnym narzędziem Remove object (gałąź wyżej).
                 Ray ray = _mainCamera.ScreenPointToRay(Mouse.current.position.ReadValue());
                 if (TryResolveTarget(ray, out RaycastHit hit, out VolumeRenderTarget target))
                 {
                     ApplyBrushAt(target, ray.origin, hit.point, CurrentMode);
                 }
             }
-            else if (leftClickUp || rightClickUp)
+            else if (leftClickUp)
             {
-                if (CurrentMode == ToolMode.Cut && _needsMorphologyUpdate && !_isRegenerating && !LongOperation.IsRunning)
+                if (IsContinuousBrushMode(CurrentMode) && _needsMorphologyUpdate && !_isRegenerating && !LongOperation.IsRunning)
                 {
                     _needsMorphologyUpdate = false;
                     _isRegenerating = true;
@@ -1098,7 +1269,9 @@ namespace Helpers
                                 // maska CPU i tekstura GPU muszą zgadzać się co do KAŻDEGO woksela.
                                 if (erase)
                                 {
-                                    if (_dicomData.pieceOwnerMask[index] == binOwner)
+                                    // Restore przywraca tylko materiał widoczny przy aktualnym progu
+                                    // (ten sam warunek co na GPU, patrz LoadDicomData.IsRestorableVoxel).
+                                    if (_dicomData.pieceOwnerMask[index] == binOwner && _dicomData.IsRestorableVoxel(index))
                                     {
                                         _dicomData.EditHistory.Record(index, binOwner);
                                         _dicomData.pieceOwnerMask[index] = sourceOwner;
@@ -1137,6 +1310,10 @@ namespace Helpers
                 Debug.LogWarning("[VolumePicker][TunnelCut] Promień NIE przecina bryły celowanego obiektu (RayBoxIntersect zwrócił false) — brak jakiegokolwiek efektu.");
                 return;
             }
+
+            // Poprzedni tunel jeszcze się liczy — ten pomijamy (przy przytrzymaniu następny odpali
+            // się w kolejnym oknie throttlingu).
+            if (_tunnelInFlight) return;
 
             // Znacznik czasu throttlingu — sprawdzany zarówno przez mysz (HandleMouseInput),
             // jak i XR (ProcessXRTunnelContinuous), żeby przytrzymanie nie odpalało tunelu co klatkę.
@@ -1220,38 +1397,45 @@ namespace Helpers
             // Tunel to jedno kliknięcie = jeden krok, więc granice kroku są tu jednoznaczne (inaczej
             // niż przy ciągłym pociągnięciu pędzlem, gdzie krok domyka dopiero puszczenie przycisku).
             _dicomData.EditHistory.Begin("Tunnel");
-
-            await Cysharp.Threading.Tasks.UniTask.RunOnThreadPool(() =>
+            _tunnelInFlight = true;
+            try
             {
-                Vector3 seg = voxelEnd - voxelStart;
-                float segLenSq = Mathf.Max(seg.sqrMagnitude, 1e-5f);
-                float radiusSq = radiusVoxels * radiusVoxels;
-
-                for (int z = minZ; z <= maxZ; z++)
+                await Cysharp.Threading.Tasks.UniTask.RunOnThreadPool(() =>
                 {
-                    for (int y = minY; y <= maxY; y++)
+                    Vector3 seg = voxelEnd - voxelStart;
+                    float segLenSq = Mathf.Max(seg.sqrMagnitude, 1e-5f);
+                    float radiusSq = radiusVoxels * radiusVoxels;
+
+                    for (int z = minZ; z <= maxZ; z++)
                     {
-                        for (int x = minX; x <= maxX; x++)
+                        for (int y = minY; y <= maxY; y++)
                         {
-                            Vector3 p = new Vector3(x + 0.5f, y + 0.5f, z + 0.5f);
-                            float t = Mathf.Clamp01(Vector3.Dot(p - voxelStart, seg) / segLenSq);
-                            Vector3 closest = voxelStart + seg * t;
-                            if ((p - closest).sqrMagnitude <= radiusSq)
+                            for (int x = minX; x <= maxX; x++)
                             {
-                                int idx = z * width * height + y * width + x;
-                                // Strażnik własności identyczny jak w CSTunnelOwner (GPU): tunel
-                                // przez jeden obiekt nie może zabierać wokseli należących do innego.
-                                if (owners[idx] == sourceOwner)
+                                Vector3 p = new Vector3(x + 0.5f, y + 0.5f, z + 0.5f);
+                                float t = Mathf.Clamp01(Vector3.Dot(p - voxelStart, seg) / segLenSq);
+                                Vector3 closest = voxelStart + seg * t;
+                                if ((p - closest).sqrMagnitude <= radiusSq)
                                 {
-                                    _dicomData.EditHistory.Record(idx, sourceOwner);
-                                    owners[idx] = binOwner;
-                                    modifiedCount++;
+                                    int idx = z * width * height + y * width + x;
+                                    // Strażnik własności identyczny jak w CSTunnelOwner (GPU): tunel
+                                    // przez jeden obiekt nie może zabierać wokseli należących do innego.
+                                    if (owners[idx] == sourceOwner)
+                                    {
+                                        _dicomData.EditHistory.Record(idx, sourceOwner);
+                                        owners[idx] = binOwner;
+                                        modifiedCount++;
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            });
+                });
+            }
+            finally
+            {
+                _tunnelInFlight = false;
+            }
 
             _dicomData.EditHistory.Commit();
 

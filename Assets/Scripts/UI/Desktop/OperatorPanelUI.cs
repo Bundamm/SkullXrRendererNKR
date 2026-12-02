@@ -81,6 +81,7 @@ namespace SkullXrRendererNKR.UI.Desktop
             session.OnScanChanged += HandleScanChanged;
             session.OnUndoHistoryChanged += RefreshUndoButton;
             session.OnInspectReport += HandleInspectReport;
+            session.OnLockChanged += HandleLockChanged;
         }
 
         private void OnDisable()
@@ -96,6 +97,7 @@ namespace SkullXrRendererNKR.UI.Desktop
             session.OnScanChanged -= HandleScanChanged;
             session.OnUndoHistoryChanged -= RefreshUndoButton;
             session.OnInspectReport -= HandleInspectReport;
+            session.OnLockChanged -= HandleLockChanged;
 
             // Menedżer remotingu żyje niezależnie od panelu — bez odpięcia jego zdarzenie sięgałoby
             // po zniszczone już elementy interfejsu.

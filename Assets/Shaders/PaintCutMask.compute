@@ -24,6 +24,14 @@ float _CutBinOwnerNorm;  // kosz/255, z którego zabiera gumka
 float _RestoreOwnerNorm; // właściciel/255, do którego gumka przywraca (źródło danego kosza, nie zawsze 0)
 float _EraseMode;        // 0 = cięcie, 1 = gumka
 
+// Wolumen gęstości (ta sama znormalizowana tekstura R16 co w shaderze raymarchingu). Czytany przez
+// gumkę (Restore) i Auto-Strip. Zadeklarowany tutaj, bo HLSL wymaga deklaracji przed użyciem.
+Texture3D<float> _VolumeTexRO;
+// Restore przywraca WYŁĄCZNIE materiał widoczny przy aktualnym progu „Visible material” — bez tego
+// wracało też to, czego przy obecnych ustawieniach nie widać. Wartość leży pół poziomu kwantyzacji
+// poniżej progu, patrz LoadDicomData.PaintOwnerBrush / IsRestorableVoxel (ten sam warunek na CPU).
+float _RestoreMinNorm;
+
 // Strażnik własności. Bez niego pociągnięcie pędzlem po wydzielonym kawałku zabierało do JEGO kosza
 // także woksele leżące w tym samym bounding boxie, ale należące do czaszki albo innego kawałka —
 // przy jednym wspólnym koszu było to niewidoczne, przy koszach per obiekt oznaczałoby ciche
@@ -55,7 +63,8 @@ void CSPaintOwnerBrush(uint3 id : SV_DispatchThreadID)
         if (_EraseMode > 0.5)
         {
             float cur = _OwnerTexRW[voxel];
-            if (abs(cur - _CutBinOwnerNorm) < 0.001)
+            if (abs(cur - _CutBinOwnerNorm) < 0.001 &&
+                _VolumeTexRO.Load(int4(voxel, 0)).r >= _RestoreMinNorm)
                 _OwnerTexRW[voxel] = _RestoreOwnerNorm;
         }
         else if (OwnedBySource(voxel))
@@ -107,7 +116,6 @@ void CSTunnelOwner(uint3 id : SV_DispatchThreadID)
 // znormalizowaną 0..1), więc próg też podajemy znormalizowany (patrz LoadDicomData.
 // StripOwnerGPU). Bez tego dispatchu zmiana w pieceOwnerMask (CPU) jest poprawna, ale
 // NIEWIDOCZNA — _MaskTex aktualizuje się dopiero po wolnej pełnej segmentacji.
-Texture3D<float> _VolumeTexRO;
 float _StripThresholdNorm;
 
 [numthreads(4,4,4)]
